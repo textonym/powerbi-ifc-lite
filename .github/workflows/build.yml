@@ -1,12 +1,15 @@
-name: Build Power BI Visual & Connector
+name: Build & Release Power BI Visual & Connector
 
 on:
   push:
     branches: [main]
+    tags:
+      - "v*"
   pull_request:
     branches: [main]
-  release:
-    types: [published]
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -43,9 +46,9 @@ jobs:
       - name: Package BIMcollab Documents Connector (.mez)
         working-directory: bimcollabDocumentsConnector
         run: |
-          mkdir -p dist .staging
+          mkdir -p dist
           python3 -c '
-          import pathlib, shutil, zipfile
+          import pathlib, zipfile
           root = pathlib.Path(".")
           pq = (root / "BIMcollabDocuments.pq").read_text(encoding="utf-8")
           icon = (root.parent / "ifcLiteViewer" / "assets" / "icon.png").read_bytes()
@@ -62,3 +65,14 @@ jobs:
           path: |
             ifcLiteViewer/dist/*.pbiviz
             bimcollabDocumentsConnector/dist/*.mez
+
+      - name: Publish GitHub Release (on v* tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            ifcLiteViewer/dist/*.pbiviz
+            bimcollabDocumentsConnector/dist/*.mez
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
