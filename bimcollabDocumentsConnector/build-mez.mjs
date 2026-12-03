@@ -27,12 +27,16 @@ const mezOut = path.join(distDir, "BIMcollabDocuments.mez");
 fs.rmSync(zipTmp, { force: true });
 fs.rmSync(mezOut, { force: true });
 
-execFileSync("pwsh", [
-  "-NoProfile",
-  "-Command",
-  `Compress-Archive -Path '${staging}\\*' -DestinationPath '${zipTmp}' -Force`
-]);
-fs.renameSync(zipTmp, mezOut);
+if (process.platform === "win32") {
+  execFileSync("pwsh", [
+    "-NoProfile",
+    "-Command",
+    `Compress-Archive -Path '${staging}\\*' -DestinationPath '${zipTmp}' -Force`
+  ]);
+  fs.renameSync(zipTmp, mezOut);
+} else {
+  execFileSync("zip", ["-j", "-q", mezOut, ...fs.readdirSync(staging).map((f) => path.join(staging, f))]);
+}
 fs.rmSync(staging, { recursive: true, force: true });
 
 const stat = fs.statSync(mezOut);

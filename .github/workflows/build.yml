@@ -45,9 +45,7 @@ jobs:
 
       - name: Package BIMcollab Documents Connector (.mez)
         working-directory: bimcollabDocumentsConnector
-        run: |
-          mkdir -p dist
-          python3 -c "import pathlib, zipfile; r=pathlib.Path('.'); pq=(r/'BIMcollabDocuments.pq').read_text('utf-8'); ic=(r.parent/'ifcLiteViewer'/'assets'/'icon.png').read_bytes(); zf=zipfile.ZipFile(r/'dist'/'BIMcollabDocuments.mez','w',zipfile.ZIP_DEFLATED); zf.writestr('BIMcollabDocuments.m','\ufeff'+pq); [zf.writestr(f'icon{s}.png',ic) for s in (16,20,24,32,40,48,64)]; zf.close()"
+        run: node build-mez.mjs
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
