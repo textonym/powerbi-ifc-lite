@@ -97,11 +97,22 @@ export async function parseIfcGeometry(
         const totalJobs = prePass.totalJobs ?? 0;
 
         const rawRtc = prePass.rtcOffset ?? [0, 0, 0];
-        const useShared = sharedRtcOffset !== undefined && sharedRtcOffset !== null;
-        const rtcX = useShared ? sharedRtcOffset[0] : (rawRtc[0] ?? 0);
-        const rtcY = useShared ? sharedRtcOffset[1] : (rawRtc[1] ?? 0);
-        const rtcZ = useShared ? sharedRtcOffset[2] : (rawRtc[2] ?? 0);
-        const needsShift = useShared ? true : Boolean(prePass.needsShift);
+        const ownNeedsShift = Boolean(prePass.needsShift);
+        // Only share the federation RTC origin when this model is ALSO georeferenced
+        // and lies within 50 km of the shared origin (prevents shifting local-origin models away)
+        let useShared = false;
+        if (sharedRtcOffset !== undefined && sharedRtcOffset !== null && ownNeedsShift) {
+            const dx = (rawRtc[0] ?? 0) - sharedRtcOffset[0];
+            const dy = (rawRtc[1] ?? 0) - sharedRtcOffset[1];
+            const dz = (rawRtc[2] ?? 0) - sharedRtcOffset[2];
+            if (Math.hypot(dx, dy, dz) < 50000) {
+                useShared = true;
+            }
+        }
+        const rtcX = useShared ? sharedRtcOffset![0] : (rawRtc[0] ?? 0);
+        const rtcY = useShared ? sharedRtcOffset![1] : (rawRtc[1] ?? 0);
+        const rtcZ = useShared ? sharedRtcOffset![2] : (rawRtc[2] ?? 0);
+        const needsShift = useShared ? true : ownNeedsShift;
         const unitScale = prePass.unitScale || 1.0;
 
         if (!prePass.jobs || totalJobs === 0) {

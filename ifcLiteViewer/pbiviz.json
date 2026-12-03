@@ -4,7 +4,7 @@
         "displayName": "IFC-Lite 3D BIM Viewer",
         "guid": "ifcLiteViewerA031BB63DE354ADEA4E0E820AA607510",
         "visualClassName": "Visual",
-        "version": "1.3.0.0",
+        "version": "1.4.0.0",
         "description": "High-performance local, federated, and BIMcollab Nexus IFC/IFCZIP 3D BIM viewer for Power BI, powered by IFC-Lite Rust/WASM and Three.js.",
         "supportUrl": "https://github.com/textonym/powerbi-ifc-lite/issues",
         "gitHubUrl": "https://github.com/textonym/powerbi-ifc-lite"

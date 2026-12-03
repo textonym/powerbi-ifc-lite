@@ -283,6 +283,19 @@ export class Visual implements IVisual {
                 );
             }
 
+            // If Power BI segmented the dataset (e.g. >1,000 chunk rows across many models),
+            // request the next segment before decoding so no .ifczip model is truncated!
+            if (dataView?.metadata?.segment) {
+                const moreRequested = this.host.fetchMoreData(true);
+                if (moreRequested) {
+                    const rowCount = dataView.categorical?.categories?.[0]?.values?.length ?? 0;
+                    this.projectBannerEl.textContent = `Receiving Power BI data... (${rowCount.toLocaleString()} chunks)`;
+                    this.projectBannerEl.classList.remove("ifc-hidden");
+                    this.events.renderingFinished(options);
+                    return;
+                }
+            }
+
             const vp = this.formattingSettings.viewportCard;
             const ap = this.formattingSettings.appearanceCard;
             const ghostPct = Math.max(2, Math.min(100, Number(ap.ghostOpacity.value) || 14));
@@ -875,10 +888,11 @@ export class Visual implements IVisual {
                 nameCol && nameCol.values[i] !== null && nameCol.values[i] !== undefined
                     ? String(nameCol.values[i]).trim() || "PowerQuery_Model.ifc"
                     : "PowerQuery_Model.ifc";
-            const idx =
+            const parsedIdx =
                 idxCol && idxCol.values[i] !== null && idxCol.values[i] !== undefined
-                    ? Number(idxCol.values[i]) || i
-                    : i;
+                    ? Number(idxCol.values[i])
+                    : NaN;
+            const idx = Number.isFinite(parsedIdx) ? parsedIdx : i;
 
             const existingGrp = grouped.get(name);
             if (existingGrp) {
