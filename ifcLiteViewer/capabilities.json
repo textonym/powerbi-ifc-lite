@@ -1,0 +1,159 @@
+{
+    "dataRoles": [
+        {
+            "displayName": "Element ID (GlobalId / ExpressId / IfcType)",
+            "name": "elementId",
+            "kind": "Grouping"
+        },
+        {
+            "displayName": "Category / Color Group",
+            "name": "category",
+            "kind": "Grouping"
+        },
+        {
+            "displayName": "Measure / Value",
+            "name": "measure",
+            "kind": "Measure"
+        },
+        {
+            "displayName": "Project Name (Power Query)",
+            "name": "projectName",
+            "kind": "Grouping"
+        },
+        {
+            "displayName": "Model Name (Power Query)",
+            "name": "modelName",
+            "kind": "Grouping"
+        },
+        {
+            "displayName": "Chunk Index (Power Query)",
+            "name": "chunkIndex",
+            "kind": "Grouping"
+        },
+        {
+            "displayName": "Model Data Chunk (Base64)",
+            "name": "modelChunk",
+            "kind": "Grouping"
+        }
+    ],
+    "objects": {
+        "viewport": {
+            "displayName": "Viewport",
+            "properties": {
+                "backgroundColor": {
+                    "displayName": "Background Color",
+                    "type": {
+                        "fill": {
+                            "solid": {
+                                "color": true
+                            }
+                        }
+                    }
+                },
+                "showGrid": {
+                    "displayName": "Show Ground Grid",
+                    "type": {
+                        "bool": true
+                    }
+                },
+                "showToolbar": {
+                    "displayName": "Show Toolbar",
+                    "type": {
+                        "bool": true
+                    }
+                }
+            }
+        },
+        "appearance": {
+            "displayName": "Appearance",
+            "properties": {
+                "highlightColor": {
+                    "displayName": "Selection Highlight Color",
+                    "type": {
+                        "fill": {
+                            "solid": {
+                                "color": true
+                            }
+                        }
+                    }
+                },
+                "ghostOpacity": {
+                    "displayName": "Unmatched Ghost Opacity (%)",
+                    "type": {
+                        "numeric": true
+                    }
+                },
+                "hideSpacesByDefault": {
+                    "displayName": "Hide IfcSpace by Default",
+                    "type": {
+                        "bool": true
+                    }
+                }
+            }
+        }
+    },
+    "dataViewMappings": [
+        {
+            "categorical": {
+                "categories": {
+                    "select": [
+                        {
+                            "for": {
+                                "in": "elementId"
+                            }
+                        },
+                        {
+                            "for": {
+                                "in": "projectName"
+                            }
+                        },
+                        {
+                            "for": {
+                                "in": "modelName"
+                            }
+                        },
+                        {
+                            "for": {
+                                "in": "chunkIndex"
+                            }
+                        },
+                        {
+                            "for": {
+                                "in": "modelChunk"
+                            }
+                        }
+                    ],
+                    "dataReductionAlgorithm": {
+                        "top": {
+                            "count": 30000
+                        }
+                    }
+                },
+                "values": {
+                    "group": {
+                        "by": "category",
+                        "select": [
+                            {
+                                "for": {
+                                    "in": "measure"
+                                }
+                            }
+                        ]
+                    }
+                }
+            }
+        }
+    ],
+    "supportsLandingPage": true,
+    "supportsEmptyDataView": true,
+    "supportsHighlight": true,
+    "privileges": [
+        {
+            "name": "WebAccess",
+            "essential": false,
+            "parameters": [
+                "https://*.bimcollab.com"
+            ]
+        }
+    ]
+}

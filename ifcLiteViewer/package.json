@@ -1,0 +1,36 @@
+{
+  "name": "powerbi-ifc-lite-viewer",
+  "description": "High-performance Power BI custom visual for local, federated, and BIMcollab Nexus IFC / IFCZIP 3D BIM models powered by IFC-Lite (Rust/WASM) and Three.js.",
+  "version": "1.3.0.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/textonym/powerbi-ifc-lite"
+  },
+  "license": "MPL-2.0",
+  "scripts": {
+    "pbiviz": "pbiviz",
+    "embed-wasm": "node scripts/embed-wasm.mjs",
+    "prestart": "node scripts/embed-wasm.mjs",
+    "prepackage": "node scripts/embed-wasm.mjs",
+    "start": "pbiviz start",
+    "package": "pbiviz package",
+    "lint": "npx eslint ."
+  },
+  "dependencies": {
+    "@ifc-lite/geometry": "^9.0.1",
+    "@ifc-lite/parser": "^11.1.1",
+    "@ifc-lite/wasm": "^14.0.1",
+    "@types/d3": "7.4.3",
+    "d3": "7.9.0",
+    "powerbi-visuals-api": "5.11.1",
+    "powerbi-visuals-utils-formattingmodel": "6.0.4",
+    "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "@types/three": "^0.187.0",
+    "@typescript-eslint/eslint-plugin": "^8.8.0",
+    "eslint": "^9.11.1",
+    "eslint-plugin-powerbi-visuals": "^1.0.0",
+    "typescript": "5.5.4"
+  }
+}

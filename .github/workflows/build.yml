@@ -1,0 +1,64 @@
+name: Build Power BI Visual & Connector
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  release:
+    types: [published]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: ifcLiteViewer/package-lock.json
+
+      - name: Install Power BI Visuals CLI (pbiviz)
+        run: npm install -g powerbi-visuals-tools
+
+      - name: Install visual dependencies
+        working-directory: ifcLiteViewer
+        run: npm ci
+
+      - name: Embed WASM & verify engine end-to-end
+        working-directory: ifcLiteViewer
+        run: |
+          npm run embed-wasm
+          node scripts/verify-engine.mjs
+
+      - name: Package Power BI Custom Visual (.pbiviz)
+        working-directory: ifcLiteViewer
+        run: pbiviz package --no-minify
+
+      - name: Package BIMcollab Documents Connector (.mez)
+        working-directory: bimcollabDocumentsConnector
+        run: |
+          mkdir -p dist .staging
+          python3 -c '
+          import pathlib, shutil, zipfile
+          root = pathlib.Path(".")
+          pq = (root / "BIMcollabDocuments.pq").read_text(encoding="utf-8")
+          icon = (root.parent / "ifcLiteViewer" / "assets" / "icon.png").read_bytes()
+          with zipfile.ZipFile(root / "dist" / "BIMcollabDocuments.mez", "w", zipfile.ZIP_DEFLATED) as zf:
+              zf.writestr("BIMcollabDocuments.m", "\ufeff" + pq)
+              for s in [16, 20, 24, 32, 40, 48, 64]:
+                  zf.writestr(f"icon{s}.png", icon)
+          '
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: powerbi-ifc-lite-artifacts
+          path: |
+            ifcLiteViewer/dist/*.pbiviz
+            bimcollabDocumentsConnector/dist/*.mez
