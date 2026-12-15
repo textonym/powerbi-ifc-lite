@@ -1,0 +1,35 @@
+{
+  "name": "bimcollab-ifc-uploader",
+  "version": "1.0.0",
+  "description": "Local Web UI and CLI tool to upload local or SharePoint IFC/IFCZIP files to BIMcollab Nexus via the Documents API v1",
+  "type": "module",
+  "main": "dist/cli.js",
+  "bin": {
+    "bimcollab-upload": "dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev:ui": "tsx src/cli.ts ui",
+    "start:ui": "node dist/cli.js ui",
+    "cli": "tsx src/cli.ts",
+    "test": "node --import tsx --test test/*.test.ts"
+  },
+  "dependencies": {
+    "@azure/msal-node": "^2.16.3",
+    "commander": "^12.1.0",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "multer": "^2.5.0"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.0",
+    "@types/multer": "^1.4.12",
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "license": "MPL-2.0"
+}

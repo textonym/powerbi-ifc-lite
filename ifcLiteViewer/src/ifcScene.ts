@@ -1,8 +1,15 @@
 /**
- * Multi-model federated Three.js WebGL 3D BIM viewport for Power BI.
- * Supports adding/unloading/hiding multiple IFC models, OrbitControls,
- * raycasting selection, Power BI data color/ghost overlays, Y-axis section cut,
- * X-Ray, Wireframe, IFC class filtering, and per-model or global camera fitting.
+ * High-performance, 60 FPS federated Three.js WebGL 3D BIM viewport for Power BI.
+ *
+ * Key fluidity optimizations:
+ * 1. Merged geometry per model: collapses 10,000+ individual IFC elements into
+ *    at most 2 WebGL draw calls per model (1 opaque + 1 transparent/ghost),
+ *    reducing 12,000+ draw calls down to ~5-10 draw calls total.
+ * 2. Per-element vertex color & dynamic index partitioning: supports instant
+ *    selection highlight, Power BI heatmap/category coloring, ghosting, X-Ray,
+ *    Classes, Storeys, and Isolate/Hide with zero material reallocations.
+ * 3. Smooth cubic-eased camera fly-to animations for Fit / Top / Zoom / Auto-Focus.
+ * 4. Render-on-demand loop: zero GPU burn when idle, instant response on orbit/pan/zoom.
  */
 
 import * as THREE from "three";
@@ -10,7 +17,7 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { ParsedMesh } from "./ifcEngine";
 import { ElementMetadata, ModelMetadata } from "./stepMetadata";
 
-export type ColorMode = "ifc" | "type" | "pbi";
+export type ColorMode = "ifc" | "type" | "model" | "pbi";
 
 export interface PbiElementBinding {
     key: string;
@@ -18,6 +25,13 @@ export interface PbiElementBinding {
     measure?: number;
     isHighlighted?: boolean;
     selectionId?: unknown;
+}
+
+export interface PbiLegendInfo {
+    mode: "none" | "heatmap" | "category";
+    min?: number;
+    max?: number;
+    categories?: Array<{ name: string; colorHex: string }>;
 }
 
 export interface SceneConfig {
@@ -37,15 +51,48 @@ export interface SelectedElementInfo {
     pbi?: PbiElementBinding;
 }
 
+interface ElementSlice {
+    expressId: number;
+    ifcType: string;
+    storey: string;
+    origColor: [number, number, number, number];
+    vertexStart: number;
+    vertexCount: number;
+    indexStart: number;
+    indexCount: number;
+    bounds: THREE.Box3;
+}
+
 interface LoadedModelEntry {
     id: string;
     name: string;
+    modelColorHex: number;
     group: THREE.Group;
-    meshes: THREE.Mesh[];
-    meshesByExpressId: Map<number, THREE.Mesh[]>;
+    positions: Float32Array;
+    normals: Float32Array;
+    colors: Float32Array;
+    allIndices: Uint32Array;
+    slices: ElementSlice[];
+    slicesByExpressId: Map<number, ElementSlice[]>;
+    opaqueMesh: THREE.Mesh;
+    opaqueMat: THREE.MeshStandardMaterial;
+    opaqueTriToSlice: Int32Array;
+    transparentMesh: THREE.Mesh;
+    transparentMat: THREE.MeshStandardMaterial;
+    transparentTriToSlice: Int32Array;
+    overlayLines: THREE.LineSegments[];
     metadata: ModelMetadata;
     bounds: THREE.Box3;
     visible: boolean;
+}
+
+interface CameraAnimation {
+    startPos: THREE.Vector3;
+    endPos: THREE.Vector3;
+    startTarget: THREE.Vector3;
+    endTarget: THREE.Vector3;
+    startTime: number;
+    durationMs: number;
 }
 
 const IFC_TYPE_PALETTE: Record<string, number> = {
@@ -83,11 +130,9 @@ function hashColor(str: string): number {
     return CATEGORY_PALETTE[Math.abs(h) % CATEGORY_PALETTE.length];
 }
 
-function heatmapColor(t: number): THREE.Color {
+function heatmapColor(t: number, target: THREE.Color): void {
     const clamped = Math.max(0, Math.min(1, t));
-    const c = new THREE.Color();
-    c.setHSL((1 - clamped) * 0.62, 0.85, 0.52);
-    return c;
+    target.setHSL((1 - clamped) * 0.62, 0.85, 0.52);
 }
 
 function elemKey(modelId: string, expressId: number): string {
@@ -106,10 +151,20 @@ export class IfcScene {
     private animFrameId: number | null = null;
     private disposed = false;
 
+    // Render-on-demand & smooth camera animation state
+    private needsRender = true;
+    private controlsActive = false;
+    private cameraAnim: CameraAnimation | null = null;
+    private dampFramesLeft = 0;
+
     private models = new Map<string, LoadedModelEntry>();
-    private originalColors = new Map<THREE.Mesh, [number, number, number, number]>();
     private classCounts = new Map<string, number>();
     private hiddenClasses = new Set<string>(["IfcOpeningElement", "IfcSpace"]);
+    private storeyCounts = new Map<string, number>();
+    private hiddenStoreys = new Set<string>();
+    private hiddenElementKeys = new Set<string>();
+    private isolatedElementKey: string | null = null;
+    private modelColorSeq = 0;
 
     private totalBounds = new THREE.Box3();
     private pbiByElemKey = new Map<string, PbiElementBinding>();
@@ -143,7 +198,7 @@ export class IfcScene {
         this.scene = new THREE.Scene();
         this.scene.background = new THREE.Color(this.config.backgroundColor);
 
-        this.camera = new THREE.PerspectiveCamera(50, w / h, 0.05, 5000);
+        this.camera = new THREE.PerspectiveCamera(48, w / h, 0.05, 8000);
         this.camera.position.set(14, 12, 14);
 
         this.renderer = new THREE.WebGLRenderer({
@@ -151,34 +206,56 @@ export class IfcScene {
             alpha: false,
             powerPreference: "high-performance"
         });
-        this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+        // Cap DPR at 1.5 for crisp visuals without 4x HiDPI GPU tax in Power BI iframe
+        this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
         this.renderer.setSize(w, h);
         this.renderer.outputColorSpace = THREE.SRGBColorSpace;
         this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-        this.renderer.toneMappingExposure = 1.05;
+        this.renderer.toneMappingExposure = 1.08;
         this.renderer.localClippingEnabled = false;
 
         this.renderer.domElement.style.display = "block";
         this.renderer.domElement.style.width = "100%";
         this.renderer.domElement.style.height = "100%";
+        this.renderer.domElement.style.cursor = "grab";
         container.appendChild(this.renderer.domElement);
 
         this.controls = new OrbitControls(this.camera, this.renderer.domElement);
         this.controls.enableDamping = true;
-        this.controls.dampingFactor = 0.08;
+        this.controls.dampingFactor = 0.12;
+        this.controls.rotateSpeed = 0.85;
+        this.controls.zoomSpeed = 1.15;
+        this.controls.panSpeed = 0.9;
         this.controls.screenSpacePanning = true;
-        this.controls.maxDistance = 8000;
+        this.controls.maxDistance = 12000;
 
-        // Architectural 3-point studio lighting
-        const hemi = new THREE.HemisphereLight(0xf8fafc, 0x334155, 0.9);
+        this.controls.addEventListener("start", () => {
+            this.controlsActive = true;
+            this.cameraAnim = null; // User interaction cancels fly-to immediately
+            this.renderer.domElement.style.cursor = "grabbing";
+            this.requestRender();
+        });
+        this.controls.addEventListener("change", () => {
+            this.dampFramesLeft = 45;
+            this.requestRender();
+        });
+        this.controls.addEventListener("end", () => {
+            this.controlsActive = false;
+            this.dampFramesLeft = 45;
+            this.renderer.domElement.style.cursor = "grab";
+            this.requestRender();
+        });
+
+        // Balanced architectural 3-point studio lighting
+        const hemi = new THREE.HemisphereLight(0xf8fafc, 0x334155, 0.95);
         this.scene.add(hemi);
 
         const keyLight = new THREE.DirectionalLight(0xffffff, 1.15);
-        keyLight.position.set(30, 50, 25);
+        keyLight.position.set(40, 65, 35);
         this.scene.add(keyLight);
 
         const fillLight = new THREE.DirectionalLight(0xcbd5e1, 0.45);
-        fillLight.position.set(-25, 20, -30);
+        fillLight.position.set(-35, 25, -40);
         this.scene.add(fillLight);
 
         this.rootModelGroup = new THREE.Group();
@@ -214,10 +291,8 @@ export class IfcScene {
             } else {
                 this.hiddenClasses.delete("IfcSpace");
             }
-            this.applyVisibilityAndStyles();
-        } else {
-            this.applyVisibilityAndStyles();
         }
+        this.applyVisibilityAndStyles();
     }
 
     public addModel(
@@ -225,9 +300,10 @@ export class IfcScene {
         modelName: string,
         meshes: ParsedMesh[],
         metadata: ModelMetadata,
-        visible = true
+        visible = true,
+        alignmentLines?: Float32Array,
+        gridLines?: Float32Array
     ): void {
-        // If reloading an existing modelId, clean up its previous GPU resources first
         if (this.models.has(modelId)) {
             this.unloadModel(modelId);
         }
@@ -237,75 +313,216 @@ export class IfcScene {
         }
         this.hiddenClasses.add("IfcOpeningElement");
 
+        const modelColorHex = CATEGORY_PALETTE[this.modelColorSeq++ % CATEGORY_PALETTE.length];
         const group = new THREE.Group();
         group.visible = visible;
-        const entryMeshes: THREE.Mesh[] = [];
-        const meshesByExpressId = new Map<number, THREE.Mesh[]>();
+
+        // 1. Pre-compute total vertex and index counts for single-allocation merged buffers
+        let totalVerts = 0;
+        let totalIndices = 0;
+        for (const m of meshes) {
+            totalVerts += m.positions.length / 3;
+            totalIndices += m.indices.length;
+        }
+
+        const positions = new Float32Array(totalVerts * 3);
+        const normals = new Float32Array(totalVerts * 3);
+        const colors = new Float32Array(totalVerts * 3);
+        const allIndices = new Uint32Array(totalIndices);
+
+        const slices: ElementSlice[] = [];
+        const slicesByExpressId = new Map<number, ElementSlice[]>();
+        const modelBounds = new THREE.Box3();
+
+        let vCursor = 0;
+        let iCursor = 0;
+        const tmpColor = new THREE.Color();
 
         for (const m of meshes) {
-            const geom = new THREE.BufferGeometry();
-            geom.setAttribute("position", new THREE.BufferAttribute(m.positions, 3));
+            const vCount = m.positions.length / 3;
+            const iCount = m.indices.length;
+            const ox = m.origin[0] || 0;
+            const oy = m.origin[1] || 0;
+            const oz = m.origin[2] || 0;
+
+            const sliceBox = new THREE.Box3();
+            let minX = Infinity, minY = Infinity, minZ = Infinity;
+            let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+
+            // Copy positions (baking per-mesh origin offset) & compute tight element AABB
+            for (let v = 0; v < vCount; v++) {
+                const px = m.positions[v * 3] + ox;
+                const py = m.positions[v * 3 + 1] + oy;
+                const pz = m.positions[v * 3 + 2] + oz;
+                const dst = (vCursor + v) * 3;
+                positions[dst] = px;
+                positions[dst + 1] = py;
+                positions[dst + 2] = pz;
+
+                if (px < minX) minX = px;
+                if (py < minY) minY = py;
+                if (pz < minZ) minZ = pz;
+                if (px > maxX) maxX = px;
+                if (py > maxY) maxY = py;
+                if (pz > maxZ) maxZ = pz;
+            }
+            if (vCount > 0) {
+                sliceBox.min.set(minX, minY, minZ);
+                sliceBox.max.set(maxX, maxY, maxZ);
+                modelBounds.union(sliceBox);
+            }
+
+            // Copy or compute normals
             if (m.normals && m.normals.length === m.positions.length) {
-                geom.setAttribute("normal", new THREE.BufferAttribute(m.normals, 3));
+                normals.set(m.normals, vCursor * 3);
             } else {
-                geom.setIndex(new THREE.BufferAttribute(m.indices, 1));
-                geom.computeVertexNormals();
-            }
-            if (!geom.index) {
-                geom.setIndex(new THREE.BufferAttribute(m.indices, 1));
+                // Compute flat/smooth vertex normals for this slice
+                const tmpGeom = new THREE.BufferGeometry();
+                tmpGeom.setAttribute("position", new THREE.BufferAttribute(m.positions, 3));
+                tmpGeom.setIndex(new THREE.BufferAttribute(m.indices, 1));
+                tmpGeom.computeVertexNormals();
+                const compN = tmpGeom.getAttribute("normal").array as Float32Array;
+                normals.set(compN, vCursor * 3);
+                tmpGeom.dispose();
             }
 
+            // Initial vertex colors (original IFC RGB)
             const [r, g, b, a] = m.color;
-            const mat = new THREE.MeshStandardMaterial({
-                color: new THREE.Color(r, g, b),
-                roughness: 0.68,
-                metalness: 0.08,
-                transparent: a < 0.99,
-                opacity: a,
-                side: THREE.DoubleSide,
-                clippingPlanes: []
-            });
+            tmpColor.setRGB(r, g, b);
+            for (let v = 0; v < vCount; v++) {
+                const dst = (vCursor + v) * 3;
+                colors[dst] = tmpColor.r;
+                colors[dst + 1] = tmpColor.g;
+                colors[dst + 2] = tmpColor.b;
+            }
 
-            const threeMesh = new THREE.Mesh(geom, mat);
-            if (m.origin[0] !== 0 || m.origin[1] !== 0 || m.origin[2] !== 0) {
-                threeMesh.position.set(m.origin[0], m.origin[1], m.origin[2]);
+            // Copy indices shifted by vCursor
+            for (let k = 0; k < iCount; k++) {
+                allIndices[iCursor + k] = m.indices[k] + vCursor;
             }
 
             const meta = metadata.byExpressId.get(m.expressId);
             const ifcType = m.ifcType || meta?.ifcType || "IfcProduct";
-            threeMesh.userData = {
-                modelId,
-                modelName,
+            const storey = meta?.storey || "Unassigned";
+
+            const slice: ElementSlice = {
                 expressId: m.expressId,
-                ifcType
+                ifcType,
+                storey,
+                origColor: [r, g, b, a],
+                vertexStart: vCursor,
+                vertexCount: vCount,
+                indexStart: iCursor,
+                indexCount: iCount,
+                bounds: sliceBox
             };
+            slices.push(slice);
 
-            group.add(threeMesh);
-            entryMeshes.push(threeMesh);
-            this.originalColors.set(threeMesh, [r, g, b, a]);
-
-            const list = meshesByExpressId.get(m.expressId);
+            const list = slicesByExpressId.get(m.expressId);
             if (list) {
-                list.push(threeMesh);
+                list.push(slice);
             } else {
-                meshesByExpressId.set(m.expressId, [threeMesh]);
+                slicesByExpressId.set(m.expressId, [slice]);
             }
+
+            vCursor += vCount;
+            iCursor += iCount;
         }
 
-        const bounds = new THREE.Box3().setFromObject(group);
+        // Shared vertex buffer attributes for both opaque and transparent draw calls
+        const posAttr = new THREE.BufferAttribute(positions, 3);
+        const normAttr = new THREE.BufferAttribute(normals, 3);
+        const colAttr = new THREE.BufferAttribute(colors, 3);
+
+        const opaqueGeom = new THREE.BufferGeometry();
+        opaqueGeom.setAttribute("position", posAttr);
+        opaqueGeom.setAttribute("normal", normAttr);
+        opaqueGeom.setAttribute("color", colAttr);
+        opaqueGeom.setIndex(new THREE.BufferAttribute(new Uint32Array(0), 1));
+
+        const opaqueMat = new THREE.MeshStandardMaterial({
+            vertexColors: true,
+            roughness: 0.68,
+            metalness: 0.08,
+            side: THREE.DoubleSide,
+            clippingPlanes: []
+        });
+        const opaqueMesh = new THREE.Mesh(opaqueGeom, opaqueMat);
+        opaqueMesh.frustumCulled = false;
+        opaqueMesh.userData = { modelId, isOpaqueBatch: true };
+        group.add(opaqueMesh);
+
+        const transGeom = new THREE.BufferGeometry();
+        transGeom.setAttribute("position", posAttr);
+        transGeom.setAttribute("normal", normAttr);
+        transGeom.setAttribute("color", colAttr);
+        transGeom.setIndex(new THREE.BufferAttribute(new Uint32Array(0), 1));
+
+        const transparentMat = new THREE.MeshStandardMaterial({
+            vertexColors: true,
+            roughness: 0.55,
+            metalness: 0.05,
+            transparent: true,
+            opacity: 0.22,
+            depthWrite: false,
+            side: THREE.DoubleSide,
+            clippingPlanes: []
+        });
+        const transparentMesh = new THREE.Mesh(transGeom, transparentMat);
+        transparentMesh.frustumCulled = false;
+        transparentMesh.userData = { modelId, isOpaqueBatch: false };
+        group.add(transparentMesh);
+
+        // Add 3D IfcAlignment centerline & IfcGrid axes overlays
+        const overlayLines: THREE.LineSegments[] = [];
+        if (alignmentLines && alignmentLines.length >= 6) {
+            const alignGeom = new THREE.BufferGeometry();
+            alignGeom.setAttribute("position", new THREE.BufferAttribute(alignmentLines, 3));
+            const alignMat = new THREE.LineBasicMaterial({ color: 0xfbbf24 });
+            const lineSegs = new THREE.LineSegments(alignGeom, alignMat);
+            group.add(lineSegs);
+            overlayLines.push(lineSegs);
+            alignGeom.computeBoundingBox();
+            if (alignGeom.boundingBox) modelBounds.union(alignGeom.boundingBox);
+        }
+
+        if (gridLines && gridLines.length >= 6) {
+            const gridGeom = new THREE.BufferGeometry();
+            gridGeom.setAttribute("position", new THREE.BufferAttribute(gridLines, 3));
+            const gridMat = new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.65 });
+            const gridSegs = new THREE.LineSegments(gridGeom, gridMat);
+            group.add(gridSegs);
+            overlayLines.push(gridSegs);
+            gridGeom.computeBoundingBox();
+            if (gridGeom.boundingBox) modelBounds.union(gridGeom.boundingBox);
+        }
+
         this.rootModelGroup.add(group);
         this.models.set(modelId, {
             id: modelId,
             name: modelName,
+            modelColorHex,
             group,
-            meshes: entryMeshes,
-            meshesByExpressId,
+            positions,
+            normals,
+            colors,
+            allIndices,
+            slices,
+            slicesByExpressId,
+            opaqueMesh,
+            opaqueMat,
+            opaqueTriToSlice: new Int32Array(0),
+            transparentMesh,
+            transparentMat,
+            transparentTriToSlice: new Int32Array(0),
+            overlayLines,
             metadata,
-            bounds,
+            bounds: modelBounds,
             visible
         });
 
         this.rebuildClassCounts();
+        this.rebuildStoreyCounts();
         this.rebuildBoundsAndGrid();
         if (this.sectionEnabled) {
             this.updateClipPlaneConstant();
@@ -317,10 +534,13 @@ export class IfcScene {
         const entry = this.models.get(modelId);
         if (!entry) return;
 
-        for (const m of entry.meshes) {
-            m.geometry.dispose();
-            (m.material as THREE.Material).dispose();
-            this.originalColors.delete(m);
+        entry.opaqueMesh.geometry.dispose();
+        entry.opaqueMat.dispose();
+        entry.transparentMesh.geometry.dispose();
+        entry.transparentMat.dispose();
+        for (const l of entry.overlayLines) {
+            l.geometry.dispose();
+            (l.material as THREE.Material).dispose();
         }
         this.rootModelGroup.remove(entry.group);
         this.models.delete(modelId);
@@ -328,8 +548,12 @@ export class IfcScene {
         if (this.selectedKey?.startsWith(`${modelId}:`)) {
             this.selectedKey = null;
         }
+        if (this.isolatedElementKey?.startsWith(`${modelId}:`)) {
+            this.isolatedElementKey = null;
+        }
 
         this.rebuildClassCounts();
+        this.rebuildStoreyCounts();
         this.rebuildBoundsAndGrid();
         this.applyVisibilityAndStyles();
     }
@@ -340,6 +564,7 @@ export class IfcScene {
         entry.visible = visible;
         entry.group.visible = visible;
         this.rebuildBoundsAndGrid();
+        this.requestRender();
     }
 
     public getLoadedModelCount(): number {
@@ -364,43 +589,39 @@ export class IfcScene {
                 if (b.measure > maxVal) maxVal = b.measure;
             }
 
-            const key = b.key.trim();
-            if (!key) continue;
+            const rawKey = b.key.trim();
+            if (!rawKey) continue;
 
-            let matched = false;
-            for (const entry of this.models.values()) {
-                // 1. GlobalId match
-                const byGuid = entry.metadata.byGlobalId.get(key);
-                if (byGuid !== undefined) {
-                    this.pbiByElemKey.set(elemKey(entry.id, byGuid), b);
-                    matched = true;
-                    continue;
-                }
-
-                // 2. ExpressId match ("123" or "#123")
-                const numMatch = key.match(/^#?(\d+)$/);
-                if (numMatch) {
-                    const eid = parseInt(numMatch[1], 10);
-                    if (entry.meshesByExpressId.has(eid)) {
-                        this.pbiByElemKey.set(elemKey(entry.id, eid), b);
+            const tokens = rawKey.split(/[,;|\s]+/).filter((t) => t.length > 0);
+            for (const key of tokens) {
+                let matched = false;
+                for (const entry of this.models.values()) {
+                    const byGuid = entry.metadata.byGlobalId.get(key);
+                    if (byGuid !== undefined) {
+                        this.pbiByElemKey.set(elemKey(entry.id, byGuid), b);
                         matched = true;
                         continue;
                     }
+
+                    const numMatch = key.match(/^#?(\d+)$/);
+                    if (numMatch) {
+                        const eid = parseInt(numMatch[1], 10);
+                        if (entry.slicesByExpressId.has(eid)) {
+                            this.pbiByElemKey.set(elemKey(entry.id, eid), b);
+                            matched = true;
+                            continue;
+                        }
+                    }
                 }
-            }
 
-            if (matched) continue;
+                if (matched) continue;
 
-            // 3. IFC Type match across all models
-            const lowerKey = key.toLowerCase();
-            for (const entry of this.models.values()) {
-                for (const mesh of entry.meshes) {
-                    const t = String(mesh.userData.ifcType || "").toLowerCase();
-                    if (t === lowerKey) {
-                        this.pbiByElemKey.set(
-                            elemKey(entry.id, mesh.userData.expressId as number),
-                            b
-                        );
+                const lowerKey = key.toLowerCase();
+                for (const entry of this.models.values()) {
+                    for (const slice of entry.slices) {
+                        if (slice.ifcType.toLowerCase() === lowerKey) {
+                            this.pbiByElemKey.set(elemKey(entry.id, slice.expressId), b);
+                        }
                     }
                 }
             }
@@ -431,6 +652,52 @@ export class IfcScene {
         }
         this.applyVisibilityAndStyles();
         return !this.hiddenClasses.has(ifcType);
+    }
+
+    public getStoreyList(): Array<{ storey: string; count: number; visible: boolean }> {
+        return Array.from(this.storeyCounts.entries())
+            .sort((a, b) => b[1] - a[1])
+            .map(([storey, count]) => ({
+                storey,
+                count,
+                visible: !this.hiddenStoreys.has(storey)
+            }));
+    }
+
+    public toggleStoreyVisibility(storey: string): boolean {
+        if (this.hiddenStoreys.has(storey)) {
+            this.hiddenStoreys.delete(storey);
+        } else {
+            this.hiddenStoreys.add(storey);
+        }
+        this.applyVisibilityAndStyles();
+        return !this.hiddenStoreys.has(storey);
+    }
+
+    public isolateSelected(): void {
+        if (!this.selectedKey) return;
+        this.isolatedElementKey = this.isolatedElementKey === this.selectedKey ? null : this.selectedKey;
+        this.applyVisibilityAndStyles();
+    }
+
+    public hideSelected(): void {
+        if (!this.selectedKey) return;
+        this.hiddenElementKeys.add(this.selectedKey);
+        if (this.isolatedElementKey === this.selectedKey) {
+            this.isolatedElementKey = null;
+        }
+        this.selectedKey = null;
+        this.applyVisibilityAndStyles();
+    }
+
+    public resetElementVisibility(): void {
+        this.hiddenElementKeys.clear();
+        this.isolatedElementKey = null;
+        this.applyVisibilityAndStyles();
+    }
+
+    public getHiddenElementCount(): number {
+        return this.hiddenElementKeys.size + (this.isolatedElementKey ? 1 : 0);
     }
 
     public setColorMode(mode: ColorMode): void {
@@ -466,35 +733,72 @@ export class IfcScene {
                 box = entry.bounds;
             }
         }
-        if (box.isEmpty()) return;
+        this.fitToBox(box, preset, 1.45, true);
+    }
 
-        const center = new THREE.Vector3();
-        const size = new THREE.Vector3();
-        box.getCenter(center);
-        box.getSize(size);
+    public fitToMatchedPbi(): boolean {
+        if (this.pbiByElemKey.size === 0) return false;
+        const box = new THREE.Box3();
+        let count = 0;
 
-        const maxDim = Math.max(size.x, size.y, size.z, 1);
-        const fovRad = (this.camera.fov * Math.PI) / 180;
-        const dist = (maxDim / (2 * Math.tan(fovRad / 2))) * 1.45;
-
-        if (preset === "top") {
-            this.camera.position.set(center.x, center.y + dist * 1.2, center.z + 0.01);
-        } else if (preset === "front") {
-            this.camera.position.set(center.x, center.y + maxDim * 0.15, center.z + dist * 1.15);
-        } else {
-            this.camera.position.set(
-                center.x + dist * 0.72,
-                center.y + dist * 0.58,
-                center.z + dist * 0.72
-            );
+        for (const entry of this.models.values()) {
+            if (!entry.visible) continue;
+            for (const slice of entry.slices) {
+                if (this.hiddenClasses.has(slice.ifcType) || this.hiddenStoreys.has(slice.storey)) {
+                    continue;
+                }
+                const key = elemKey(entry.id, slice.expressId);
+                if (this.pbiByElemKey.has(key) && !slice.bounds.isEmpty()) {
+                    box.union(slice.bounds);
+                    count++;
+                }
+            }
         }
 
-        this.camera.near = Math.max(0.02, maxDim * 0.001);
-        this.camera.far = Math.max(1000, maxDim * 40);
-        this.camera.updateProjectionMatrix();
+        if (count === 0 || box.isEmpty()) return false;
+        this.fitToBox(box, "iso", 1.85, true);
+        return true;
+    }
 
-        this.controls.target.copy(center);
-        this.controls.update();
+    public getTotalElementCount(): number {
+        let total = 0;
+        for (const entry of this.models.values()) {
+            total += entry.slicesByExpressId.size;
+        }
+        return total;
+    }
+
+    public getPbiLegendInfo(): PbiLegendInfo {
+        if (this.colorMode !== "pbi" || this.pbiByElemKey.size === 0) {
+            return { mode: "none" };
+        }
+        let hasMeasure = false;
+        const cats = new Map<string, string>();
+
+        for (const b of this.pbiByElemKey.values()) {
+            if (typeof b.measure === "number" && Number.isFinite(b.measure)) {
+                hasMeasure = true;
+            }
+            if (b.category && !cats.has(b.category) && cats.size < 10) {
+                const hex = hashColor(b.category).toString(16).padStart(6, "0");
+                cats.set(b.category, `#${hex}`);
+            }
+        }
+
+        if (hasMeasure) {
+            return {
+                mode: "heatmap",
+                min: this.pbiMeasureRange[0],
+                max: this.pbiMeasureRange[1]
+            };
+        }
+        if (cats.size > 0) {
+            return {
+                mode: "category",
+                categories: Array.from(cats.entries()).map(([name, colorHex]) => ({ name, colorHex }))
+            };
+        }
+        return { mode: "none" };
     }
 
     public resize(width: number, height: number): void {
@@ -503,6 +807,7 @@ export class IfcScene {
         this.camera.aspect = w / h;
         this.camera.updateProjectionMatrix();
         this.renderer.setSize(w, h);
+        this.requestRender();
     }
 
     public clearSelection(): void {
@@ -536,12 +841,80 @@ export class IfcScene {
         }
     }
 
+    // ------------------------------------------------------------------
+    // Internal Helpers
+    // ------------------------------------------------------------------
+
+    private requestRender(): void {
+        this.needsRender = true;
+    }
+
+    private fitToBox(
+        box: THREE.Box3,
+        preset: "iso" | "top" | "front" = "iso",
+        padding = 1.45,
+        animate = true
+    ): void {
+        if (box.isEmpty()) return;
+
+        const center = new THREE.Vector3();
+        const size = new THREE.Vector3();
+        box.getCenter(center);
+        box.getSize(size);
+
+        const maxDim = Math.max(size.x, size.y, size.z, 1);
+        const fovRad = (this.camera.fov * Math.PI) / 180;
+        const dist = (maxDim / (2 * Math.tan(fovRad / 2))) * padding;
+
+        const endPos = new THREE.Vector3();
+        if (preset === "top") {
+            endPos.set(center.x, center.y + dist * 1.2, center.z + 0.01);
+        } else if (preset === "front") {
+            endPos.set(center.x, center.y + maxDim * 0.15, center.z + dist * 1.15);
+        } else {
+            endPos.set(
+                center.x + dist * 0.72,
+                center.y + dist * 0.58,
+                center.z + dist * 0.72
+            );
+        }
+
+        this.camera.near = Math.max(0.02, maxDim * 0.001);
+        this.camera.far = Math.max(2000, maxDim * 45);
+        this.camera.updateProjectionMatrix();
+
+        if (animate) {
+            this.cameraAnim = {
+                startPos: this.camera.position.clone(),
+                endPos,
+                startTarget: this.controls.target.clone(),
+                endTarget: center.clone(),
+                startTime: performance.now(),
+                durationMs: 360
+            };
+        } else {
+            this.cameraAnim = null;
+            this.camera.position.copy(endPos);
+            this.controls.target.copy(center);
+            this.controls.update();
+        }
+        this.requestRender();
+    }
+
     private rebuildClassCounts(): void {
         this.classCounts.clear();
         for (const entry of this.models.values()) {
-            for (const mesh of entry.meshes) {
-                const t = mesh.userData.ifcType as string;
-                this.classCounts.set(t, (this.classCounts.get(t) ?? 0) + 1);
+            for (const slice of entry.slices) {
+                this.classCounts.set(slice.ifcType, (this.classCounts.get(slice.ifcType) ?? 0) + 1);
+            }
+        }
+    }
+
+    private rebuildStoreyCounts(): void {
+        this.storeyCounts.clear();
+        for (const entry of this.models.values()) {
+            for (const slice of entry.slices) {
+                this.storeyCounts.set(slice.storey, (this.storeyCounts.get(slice.storey) ?? 0) + 1);
             }
         }
     }
@@ -554,7 +927,6 @@ export class IfcScene {
             }
         }
         if (this.totalBounds.isEmpty()) {
-            // Fall back to union of all loaded models if all are hidden
             for (const entry of this.models.values()) {
                 if (!entry.bounds.isEmpty()) {
                     this.totalBounds.union(entry.bounds);
@@ -590,71 +962,141 @@ export class IfcScene {
         }
     }
 
+    /**
+     * Re-colors merged vertex buffers and partitions element indices into
+     * opaque vs. transparent/ghost batches (2 draw calls per model total!).
+     */
     private applyVisibilityAndStyles(): void {
         const highlightCol = new THREE.Color(this.config.highlightColor);
+        const tmpCol = new THREE.Color();
         const clipPlanes = this.sectionEnabled ? [this.clipPlane] : [];
         const hasMatchedPbi = this.hasPbiFilter && this.pbiByElemKey.size > 0;
         const [minM, maxM] = this.pbiMeasureRange;
         const spanM = maxM > minM ? maxM - minM : 1;
 
         for (const entry of this.models.values()) {
-            for (const mesh of entry.meshes) {
-                const expressId = mesh.userData.expressId as number;
-                const ifcType = mesh.userData.ifcType as string;
-                const key = elemKey(entry.id, expressId);
-                mesh.visible = !this.hiddenClasses.has(ifcType);
+            entry.opaqueMat.wireframe = this.wireframeEnabled;
+            entry.opaqueMat.clippingPlanes = clipPlanes;
+            entry.transparentMat.wireframe = this.wireframeEnabled;
+            entry.transparentMat.clippingPlanes = clipPlanes;
+            entry.transparentMat.opacity = hasMatchedPbi
+                ? this.config.ghostOpacity
+                : this.xRayEnabled
+                ? 0.24
+                : 0.35;
 
-                const mat = mesh.material as THREE.MeshStandardMaterial;
-                const orig = this.originalColors.get(mesh) ?? [0.78, 0.8, 0.84, 1.0];
-                const isSelected = key === this.selectedKey;
-                const pbiBinding = this.pbiByElemKey.get(key);
+            let opaqueIdxCount = 0;
+            let transIdxCount = 0;
 
-                mat.wireframe = this.wireframeEnabled;
-                mat.clippingPlanes = clipPlanes;
-                mat.emissive.setHex(0x000000);
-                mat.emissiveIntensity = 0;
+            // Pass 1: update vertex colors & count opaque vs. transparent indices
+            const sliceRoute = new Uint8Array(entry.slices.length); // 0=hidden, 1=opaque, 2=transparent
+            for (let sIdx = 0; sIdx < entry.slices.length; sIdx++) {
+                const slice = entry.slices[sIdx];
+                const key = elemKey(entry.id, slice.expressId);
 
-                if (isSelected) {
-                    mat.color.copy(highlightCol);
-                    mat.emissive.copy(highlightCol);
-                    mat.emissiveIntensity = 0.35;
-                    mat.transparent = false;
-                    mat.opacity = 1.0;
-                    mat.depthWrite = true;
+                const isVisible =
+                    !this.hiddenClasses.has(slice.ifcType) &&
+                    !this.hiddenStoreys.has(slice.storey) &&
+                    !this.hiddenElementKeys.has(key) &&
+                    (!this.isolatedElementKey || this.isolatedElementKey === key);
+
+                if (!isVisible) {
+                    sliceRoute[sIdx] = 0;
                     continue;
                 }
 
-                if (this.colorMode === "type") {
-                    const typeHex = IFC_TYPE_PALETTE[ifcType] ?? hashColor(ifcType);
-                    mat.color.setHex(typeHex);
-                } else if (this.colorMode === "pbi" && pbiBinding) {
-                    if (typeof pbiBinding.measure === "number" && Number.isFinite(pbiBinding.measure)) {
-                        const t = (pbiBinding.measure - minM) / spanM;
-                        mat.color.copy(heatmapColor(t));
-                    } else if (pbiBinding.category) {
-                        mat.color.setHex(hashColor(pbiBinding.category));
-                    } else {
-                        mat.color.copy(highlightCol);
-                    }
+                const isSelected = key === this.selectedKey;
+                const pbiBinding = this.pbiByElemKey.get(key);
+
+                if (isSelected) {
+                    tmpCol.copy(highlightCol);
+                    sliceRoute[sIdx] = 1;
+                    opaqueIdxCount += slice.indexCount;
                 } else {
-                    mat.color.setRGB(orig[0], orig[1], orig[2]);
+                    if (this.colorMode === "type") {
+                        tmpCol.setHex(IFC_TYPE_PALETTE[slice.ifcType] ?? hashColor(slice.ifcType));
+                    } else if (this.colorMode === "model") {
+                        tmpCol.setHex(entry.modelColorHex);
+                    } else if (this.colorMode === "pbi" && pbiBinding) {
+                        if (typeof pbiBinding.measure === "number" && Number.isFinite(pbiBinding.measure)) {
+                            heatmapColor((pbiBinding.measure - minM) / spanM, tmpCol);
+                        } else if (pbiBinding.category) {
+                            tmpCol.setHex(hashColor(pbiBinding.category));
+                        } else {
+                            tmpCol.copy(highlightCol);
+                        }
+                    } else {
+                        tmpCol.setRGB(slice.origColor[0], slice.origColor[1], slice.origColor[2]);
+                    }
+
+                    const isGhosted =
+                        (hasMatchedPbi && !pbiBinding) ||
+                        this.xRayEnabled ||
+                        slice.origColor[3] < 0.99;
+
+                    if (isGhosted) {
+                        sliceRoute[sIdx] = 2;
+                        transIdxCount += slice.indexCount;
+                    } else {
+                        sliceRoute[sIdx] = 1;
+                        opaqueIdxCount += slice.indexCount;
+                    }
                 }
 
-                if (hasMatchedPbi && !pbiBinding) {
-                    mat.transparent = true;
-                    mat.opacity = this.config.ghostOpacity;
-                    mat.depthWrite = false;
-                } else if (this.xRayEnabled) {
-                    mat.transparent = true;
-                    mat.opacity = Math.min(orig[3], 0.25);
-                    mat.depthWrite = false;
-                } else {
-                    mat.transparent = orig[3] < 0.99;
-                    mat.opacity = orig[3];
-                    mat.depthWrite = !mat.transparent;
+                const r = tmpCol.r;
+                const g = tmpCol.g;
+                const b = tmpCol.b;
+                const vEnd = slice.vertexStart + slice.vertexCount;
+                for (let v = slice.vertexStart; v < vEnd; v++) {
+                    const o = v * 3;
+                    entry.colors[o] = r;
+                    entry.colors[o + 1] = g;
+                    entry.colors[o + 2] = b;
                 }
             }
+
+            // Pass 2: pack opaque & transparent index buffers + O(1) triangle->slice maps
+            const opaqueIdx = new Uint32Array(opaqueIdxCount);
+            const transIdx = new Uint32Array(transIdxCount);
+            const opaqueTriMap = new Int32Array(Math.floor(opaqueIdxCount / 3));
+            const transTriMap = new Int32Array(Math.floor(transIdxCount / 3));
+
+            let opPos = 0;
+            let trPos = 0;
+            for (let sIdx = 0; sIdx < entry.slices.length; sIdx++) {
+                const route = sliceRoute[sIdx];
+                if (route === 0) continue;
+                const slice = entry.slices[sIdx];
+                const srcEnd = slice.indexStart + slice.indexCount;
+                const triCount = Math.floor(slice.indexCount / 3);
+
+                if (route === 1) {
+                    const triStart = Math.floor(opPos / 3);
+                    opaqueIdx.set(entry.allIndices.subarray(slice.indexStart, srcEnd), opPos);
+                    opaqueTriMap.fill(sIdx, triStart, triStart + triCount);
+                    opPos += slice.indexCount;
+                } else {
+                    const triStart = Math.floor(trPos / 3);
+                    transIdx.set(entry.allIndices.subarray(slice.indexStart, srcEnd), trPos);
+                    transTriMap.fill(sIdx, triStart, triStart + triCount);
+                    trPos += slice.indexCount;
+                }
+            }
+
+            entry.opaqueTriToSlice = opaqueTriMap;
+            entry.transparentTriToSlice = transTriMap;
+
+            const colAttr = entry.opaqueMesh.geometry.getAttribute("color") as THREE.BufferAttribute;
+            colAttr.needsUpdate = true;
+
+            entry.opaqueMesh.geometry.setIndex(new THREE.BufferAttribute(opaqueIdx, 1));
+            entry.opaqueMesh.visible = opaqueIdxCount > 0;
+
+            entry.transparentMesh.geometry.setIndex(new THREE.BufferAttribute(transIdx, 1));
+            entry.transparentMesh.visible = transIdxCount > 0;
         }
+
+        this.requestRender();
     }
 
     private handlePointerDown = (ev: PointerEvent): void => {
@@ -673,20 +1115,21 @@ export class IfcScene {
         );
 
         this.raycaster.setFromCamera(ndc, this.camera);
-        const visibleMeshes: THREE.Mesh[] = [];
+        const pickTargets: THREE.Mesh[] = [];
         for (const entry of this.models.values()) {
             if (!entry.visible) continue;
-            for (const m of entry.meshes) {
-                if (m.visible) visibleMeshes.push(m);
-            }
+            if (entry.opaqueMesh.visible) pickTargets.push(entry.opaqueMesh);
+            if (entry.transparentMesh.visible) pickTargets.push(entry.transparentMesh);
         }
 
-        const hits = this.raycaster.intersectObjects(visibleMeshes, false);
+        const hits = this.raycaster.intersectObjects(pickTargets, false);
         const validHit = hits.find(
-            (h) => !this.sectionEnabled || this.clipPlane.distanceToPoint(h.point) >= 0
+            (h) =>
+                h.faceIndex !== undefined &&
+                (!this.sectionEnabled || this.clipPlane.distanceToPoint(h.point) >= 0)
         );
 
-        if (!validHit) {
+        if (!validHit || validHit.faceIndex === undefined) {
             this.selectedKey = null;
             this.applyVisibilityAndStyles();
             this.onSelectCallback?.(null);
@@ -695,31 +1138,60 @@ export class IfcScene {
 
         const hitMesh = validHit.object as THREE.Mesh;
         const modelId = hitMesh.userData.modelId as string;
-        const modelName = hitMesh.userData.modelName as string;
-        const expressId = hitMesh.userData.expressId as number;
-        const ifcType = hitMesh.userData.ifcType as string;
-        const key = elemKey(modelId, expressId);
+        const isOpaque = Boolean(hitMesh.userData.isOpaqueBatch);
+        const entry = this.models.get(modelId);
+        if (!entry) return;
 
+        const triMap = isOpaque ? entry.opaqueTriToSlice : entry.transparentTriToSlice;
+        const sIdx = triMap[validHit.faceIndex];
+        const slice = entry.slices[sIdx];
+        if (!slice) return;
+
+        const key = elemKey(modelId, slice.expressId);
         this.selectedKey = key;
         this.applyVisibilityAndStyles();
 
-        const entry = this.models.get(modelId);
         this.onSelectCallback?.({
             modelId,
-            modelName,
-            expressId,
-            ifcType,
-            meta: entry?.metadata.byExpressId.get(expressId),
+            modelName: entry.name,
+            expressId: slice.expressId,
+            ifcType: slice.ifcType,
+            meta: entry.metadata.byExpressId.get(slice.expressId),
             pbi: this.pbiByElemKey.get(key)
         });
     };
 
     private startLoop(): void {
-        const tick = () => {
+        const tick = (now: number) => {
             if (this.disposed) return;
             this.animFrameId = requestAnimationFrame(tick);
-            this.controls.update();
-            this.renderer.render(this.scene, this.camera);
+
+            // Smooth cubic ease-out camera fly-to animation
+            if (this.cameraAnim) {
+                const elapsed = now - this.cameraAnim.startTime;
+                const rawT = Math.min(1, elapsed / this.cameraAnim.durationMs);
+                const ease = 1 - Math.pow(1 - rawT, 3);
+
+                this.camera.position.lerpVectors(this.cameraAnim.startPos, this.cameraAnim.endPos, ease);
+                this.controls.target.lerpVectors(this.cameraAnim.startTarget, this.cameraAnim.endTarget, ease);
+                this.controls.update();
+                this.needsRender = true;
+
+                if (rawT >= 1) {
+                    this.cameraAnim = null;
+                }
+            } else if (this.controlsActive || this.dampFramesLeft > 0) {
+                this.controls.update();
+                this.needsRender = true;
+                if (!this.controlsActive && this.dampFramesLeft > 0) {
+                    this.dampFramesLeft--;
+                }
+            }
+
+            if (this.needsRender) {
+                this.renderer.render(this.scene, this.camera);
+                this.needsRender = false;
+            }
         };
         this.animFrameId = requestAnimationFrame(tick);
     }

@@ -762,3 +762,117 @@
     text-overflow: ellipsis;
     white-space: nowrap;
 }
+
+/* Model RTC / Coordinate Diagnostics */
+.ifc-model-rtc {
+    font-size: 9.5px;
+    color: #94a3b8;
+    font-family: Consolas, monospace;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* Inspector Isolate/Hide bar & scrollable Pset/Qto sections */
+.ifc-inspector {
+    max-height: 62%;
+    display: flex;
+    flex-direction: column;
+}
+
+.ifc-inspector-actions {
+    display: flex;
+    gap: 5px;
+    padding: 6px 10px;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+}
+
+.ifc-inspector-scroll {
+    overflow-y: auto;
+    flex: 1;
+    min-height: 0;
+}
+
+.ifc-pset-group {
+    padding: 6px 10px 8px;
+    border-top: 1px solid rgba(148, 163, 184, 0.14);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.ifc-pset-title {
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: #38bdf8;
+    margin-bottom: 2px;
+}
+
+/* Dynamic Power BI Data Legend (Heatmap / Categories) */
+.ifc-legend {
+    position: absolute;
+    bottom: 36px;
+    left: 10px;
+    width: 190px;
+    padding: 8px 10px;
+    background: rgba(15, 23, 42, 0.88);
+    backdrop-filter: blur(8px);
+    border: 1px solid rgba(148, 163, 184, 0.24);
+    border-radius: 8px;
+    z-index: 11;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+}
+
+.ifc-legend-title {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: #e2e8f0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.ifc-legend-ramp {
+    height: 8px;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #1d4ed8 0%, #06b6d4 28%, #10b981 52%, #f59e0b 78%, #ef4444 100%);
+}
+
+.ifc-legend-minmax {
+    display: flex;
+    justify-content: space-between;
+    font-size: 10px;
+    color: #cbd5e1;
+    font-variant-numeric: tabular-nums;
+}
+
+.ifc-legend-cats {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+}
+
+.ifc-legend-cat-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 10.5px;
+    color: #cbd5e1;
+}
+
+.ifc-legend-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    flex-shrink: 0;
+}
+
+.ifc-legend-cat-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}

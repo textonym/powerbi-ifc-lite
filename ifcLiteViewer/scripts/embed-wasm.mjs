@@ -78,9 +78,18 @@ export interface PrePassResult {
   materialColors?: Uint8Array | null;
 }
 
+export interface RtcFrame {
+  x: number;
+  y: number;
+  z: number;
+  needsShift: boolean;
+}
+
 export class IfcAPI {
   constructor();
   buildPrePassOnce(data: Uint8Array): PrePassResult;
+  parseAlignmentLinesInFrame(content: string, frame: RtcFrame): Float32Array;
+  parseGridLinesInFrame(content: string, frame: RtcFrame): Float32Array;
   processGeometryBatch(
     data: Uint8Array,
     jobs_flat: Uint32Array,

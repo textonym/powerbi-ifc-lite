@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BIMcollab IFC Uploader — Local & SharePoint</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo-dot"></div>
+      <div>
+        <h1>BIMcollab IFC Uploader</h1>
+        <p class="subtitle">Local &amp; SharePoint &rarr; BIMcollab Nexus Documents API v1</p>
+      </div>
+    </div>
+    <div class="status-pills">
+      <span id="bcStatusPill" class="pill pill-off">BIMcollab: Disconnected</span>
+      <span id="spStatusPill" class="pill pill-off">SharePoint: Disconnected</span>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- STEP 1: BIMCOLLAB CONNECTION -->
+    <section class="card">
+      <div class="card-header">
+        <h2>1. BIMcollab Nexus Connection</h2>
+        <div class="tabs" id="bcAuthTabs">
+          <button type="button" class="tab active" data-mode="bearer">Bearer Token</button>
+          <button type="button" class="tab" data-mode="oauth">OAuth 2.0</button>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <label class="field">
+          <span>API Origin</span>
+          <input id="bcApiOrigin" type="text" value="https://api.eu.bimcollab.com" />
+        </label>
+        <label class="field">
+          <span>Space GUID <small class="muted">(auto-extracted from JWT)</small></span>
+          <input id="bcSpaceGuid" type="text" placeholder="e.g. 12345678-aaaa-bbbb-cccc-1234567890ab" />
+        </label>
+      </div>
+
+      <div id="bcBearerPanel">
+        <label class="field">
+          <span>Bearer Token</span>
+          <textarea id="bcBearerToken" rows="2" placeholder="Paste your BIMcollab Bearer token (or leave blank to use BIMCOLLAB_BEARER_TOKEN from .env)"></textarea>
+        </label>
+      </div>
+
+      <div id="bcOauthPanel" class="hidden">
+        <div class="grid-2">
+          <label class="field">
+            <span>Space URL</span>
+            <input id="bcSpaceUrl" type="text" placeholder="https://myspace.bimcollab.com" />
+          </label>
+          <label class="field">
+            <span>Client ID</span>
+            <input id="bcClientId" type="text" placeholder="BIMcollab OAuth Client ID" />
+          </label>
+        </div>
+        <div class="grid-2">
+          <label class="field">
+            <span>Client Secret <small class="muted">(optional for PKCE)</small></span>
+            <input id="bcClientSecret" type="password" placeholder="Optional" />
+          </label>
+          <label class="field">
+            <span>Refresh Token <small class="muted">(or use PKCE Sign-In)</small></span>
+            <input id="bcRefreshToken" type="password" placeholder="Paste refresh token" />
+          </label>
+        </div>
+      </div>
+
+      <div class="actions-row">
+        <button id="btnBcConnect" type="button" class="btn btn-primary">Connect to BIMcollab</button>
+        <button id="btnBcPkce" type="button" class="btn btn-secondary hidden">Sign in with OAuth PKCE</button>
+        <span id="bcConnectMsg" class="msg"></span>
+      </div>
+    </section>
+
+    <!-- STEP 2: TARGET PROJECT & METADATA -->
+    <section class="card" id="targetSection">
+      <div class="card-header">
+        <h2>2. Target Project &amp; Upload Settings</h2>
+        <span id="existingCountBadge" class="badge muted">Connect BIMcollab to load projects</span>
+      </div>
+
+      <div class="grid-2">
+        <label class="field">
+          <span>Project *</span>
+          <select id="selProject" disabled>
+            <option value="">-- Connect BIMcollab first --</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Project Phase <small class="muted">(optional)</small></span>
+          <select id="selPhase" disabled>
+            <option value="">(Project root / default)</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="grid-3">
+        <label class="field">
+          <span>Manufacturer / Company <small class="muted">(optional)</small></span>
+          <select id="selCompany" disabled>
+            <option value="">(None / keep existing)</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Discipline <small class="muted">(optional)</small></span>
+          <select id="selDiscipline" disabled>
+            <option value="">(None)</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Description <small class="muted">(optional)</small></span>
+          <input id="txtDescription" type="text" placeholder="e.g. Weekly coordination export" />
+        </label>
+      </div>
+
+      <div class="toggles-row">
+        <label class="checkbox-label">
+          <input id="chkSmartUpsert" type="checkbox" checked />
+          <span><strong>Smart Upsert</strong> — automatically match existing documents and increment version number</span>
+        </label>
+        <label class="checkbox-label">
+          <input id="chkDryRun" type="checkbox" />
+          <span><strong>Dry Run</strong> — preview create / new-version plan without uploading</span>
+        </label>
+      </div>
+
+      <details id="existingDocsDetails" class="details-box hidden">
+        <summary>Existing IFC documents in selected project (<span id="existingDocsCount">0</span>)</summary>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Document Number</th>
+                <th>File Name</th>
+                <th>Latest Version</th>
+                <th>Modified</th>
+              </tr>
+            </thead>
+            <tbody id="existingDocsBody"></tbody>
+          </table>
+        </div>
+      </details>
+    </section>
+
+    <!-- STEP 3: SOURCE SELECTION (LOCAL OR SHAREPOINT) -->
+    <section class="card">
+      <div class="card-header">
+        <h2>3. Select IFC / IFCZIP Source</h2>
+        <div class="tabs" id="sourceTabs">
+          <button type="button" class="tab active" data-source="local">Local Files</button>
+          <button type="button" class="tab" data-source="sharepoint">SharePoint (Microsoft Graph)</button>
+        </div>
+      </div>
+
+      <!-- LOCAL PANEL -->
+      <div id="localPanel">
+        <div id="dropZone" class="drop-zone">
+          <p class="drop-title">Drag &amp; drop <code>.ifc</code> or <code>.ifczip</code> files here</p>
+          <p class="muted">or</p>
+          <div class="actions-row center">
+            <label class="btn btn-secondary file-btn">
+              Browse Files
+              <input id="fileInput" type="file" accept=".ifc,.ifczip" multiple hidden />
+            </label>
+            <button id="btnClearLocal" type="button" class="btn btn-ghost">Clear List</button>
+          </div>
+        </div>
+
+        <div id="localFileListWrap" class="hidden">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>File Name</th>
+                  <th>Size</th>
+                  <th>Planned Action</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody id="localFileList"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="actions-row" style="margin-top: 14px;">
+          <button id="btnUploadLocal" type="button" class="btn btn-primary" disabled>
+            Upload Local Files to BIMcollab
+          </button>
+          <span id="localUploadHint" class="msg"></span>
+        </div>
+      </div>
+
+      <!-- SHAREPOINT PANEL -->
+      <div id="sharepointPanel" class="hidden">
+        <div class="subcard">
+          <div class="card-header">
+            <h3>Microsoft Graph / SharePoint Sign-In</h3>
+            <select id="spAuthMode" class="compact-select">
+              <option value="device-code">Device Code Flow (Interactive)</option>
+              <option value="client-credentials">Client Credentials (App-Only)</option>
+              <option value="access-token">Direct Graph Access Token</option>
+            </select>
+          </div>
+
+          <div id="spEntraFields" class="grid-3">
+            <label class="field">
+              <span>Tenant ID</span>
+              <input id="spTenantId" type="text" value="common" placeholder="common or tenant GUID" />
+            </label>
+            <label class="field">
+              <span>Entra App Client ID</span>
+              <input id="spClientId" type="text" placeholder="Application (client) ID" />
+            </label>
+            <label class="field" id="spSecretWrap" style="display:none;">
+              <span>Client Secret</span>
+              <input id="spClientSecret" type="password" placeholder="Client secret" />
+            </label>
+          </div>
+
+          <div id="spTokenField" class="hidden">
+            <label class="field">
+              <span>Microsoft Graph Access Token</span>
+              <textarea id="spAccessToken" rows="2" placeholder="Paste Graph Bearer token (Files.Read.All, Sites.Read.All)"></textarea>
+            </label>
+          </div>
+
+          <div class="actions-row">
+            <button id="btnSpConnect" type="button" class="btn btn-primary">Connect SharePoint</button>
+            <span id="spConnectMsg" class="msg"></span>
+          </div>
+
+          <div id="spDeviceCodeBox" class="device-code-box hidden">
+            <p id="spDeviceCodeMsg"></p>
+            <div class="device-code-row">
+              <code id="spUserCode" class="big-code"></code>
+              <a id="spVerifyLink" href="https://microsoft.com/devicelogin" target="_blank" rel="noreferrer" class="btn btn-secondary">
+                Open Microsoft Sign-In
+              </a>
+            </div>
+          </div>
+        </div>
+
+        <!-- SharePoint Browser -->
+        <div id="spBrowser" class="hidden" style="margin-top: 16px;">
+          <div class="grid-2">
+            <div class="field">
+              <span>Quick Resolve SharePoint File / Folder URL</span>
+              <div class="inline-input">
+                <input id="spDirectUrl" type="text" placeholder="Paste any SharePoint sharing or file/folder URL..." />
+                <button id="btnSpResolveUrl" type="button" class="btn btn-secondary">Resolve</button>
+              </div>
+            </div>
+            <div class="field">
+              <span>Search Sites (or paste Site URL)</span>
+              <div class="inline-input">
+                <input id="spSiteSearch" type="text" placeholder="Keyword or https://tenant.sharepoint.com/sites/..." />
+                <button id="btnSpSearchSites" type="button" class="btn btn-secondary">Search</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid-2" style="margin-top: 10px;">
+            <label class="field">
+              <span>SharePoint Site</span>
+              <select id="selSpSite">
+                <option value="">-- Select a site --</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Document Library</span>
+              <select id="selSpDrive" disabled>
+                <option value="">-- Select a library --</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="breadcrumb-bar">
+            <span id="spBreadcrumbs" class="breadcrumbs">Root</span>
+            <button id="btnSpSelectAllIfc" type="button" class="btn btn-ghost">Select All IFCs Here</button>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th style="width: 36px;"></th>
+                  <th>Name</th>
+                  <th>Size</th>
+                  <th>Planned Action</th>
+                </tr>
+              </thead>
+              <tbody id="spItemsBody">
+                <tr><td colspan="4" class="muted">Select a site and document library to browse IFC files.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="actions-row" style="margin-top: 14px;">
+            <button id="btnUploadSp" type="button" class="btn btn-primary" disabled>
+              Transfer Selected SharePoint IFCs to BIMcollab (<span id="spSelectedCount">0</span>)
+            </button>
+            <span id="spUploadHint" class="msg"></span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- STEP 4: LIVE UPLOAD PROGRESS -->
+    <section class="card hidden" id="progressSection">
+      <div class="card-header">
+        <h2>4. Upload Progress &amp; Results</h2>
+        <span id="jobSummaryBadge" class="badge">Running...</span>
+      </div>
+      <div id="progressList" class="progress-list"></div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -2,7 +2,8 @@
  * Self-contained IFC-Lite Rust/WASM geometry engine wrapper for Power BI.
  * Decompresses the inline gzipped @ifc-lite/wasm/core binary using native
  * DecompressionStream('gzip') so zero external fetch/CORS/MIME calls are needed.
- * Supports federated multi-model loading via optional sharedRtcOffset.
+ * Supports federated multi-model loading via smart sharedRtcOffset, plus
+ * IfcAlignment 3D centerlines and IfcGrid axes overlays.
  */
 
 import initWasm, { IfcAPI, version as wasmVersion } from "./vendor/ifcLiteCore";
@@ -21,12 +22,16 @@ export interface ParsedMesh {
 
 export interface GeometryLoadResult {
     meshes: ParsedMesh[];
+    alignmentLines: Float32Array;
+    gridLines: Float32Array;
     elementCount: number;
     totalTriangles: number;
     parseMs: number;
     engineVersion: string;
+    unitScale: number;
     rtcOffset: [number, number, number];
     needsShift: boolean;
+    usedSharedRtc: boolean;
 }
 
 export interface LoadProgress {
@@ -115,15 +120,37 @@ export async function parseIfcGeometry(
         const needsShift = useShared ? true : ownNeedsShift;
         const unitScale = prePass.unitScale || 1.0;
 
+        // Parse 3D IfcAlignment centerlines & IfcGrid axes in the exact same RTC frame
+        let alignmentLines: Float32Array = new Float32Array(0);
+        let gridLines: Float32Array = new Float32Array(0);
+        try {
+            const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+            const hasAlign = /IFCALIGNMENT/i.test(text);
+            const hasGrid = /IFCGRIDAXIS/i.test(text);
+            const frame = { x: rtcX, y: rtcY, z: rtcZ, needsShift };
+            if (hasAlign && typeof api.parseAlignmentLinesInFrame === "function") {
+                alignmentLines = api.parseAlignmentLinesInFrame(text, frame);
+            }
+            if (hasGrid && typeof api.parseGridLinesInFrame === "function") {
+                gridLines = api.parseGridLinesInFrame(text, frame);
+            }
+        } catch {
+            // Non-fatal: continue with solid mesh geometry
+        }
+
         if (!prePass.jobs || totalJobs === 0) {
             return {
                 meshes: [],
+                alignmentLines,
+                gridLines,
                 elementCount: 0,
                 totalTriangles: 0,
                 parseMs: Math.round(performance.now() - t0),
                 engineVersion,
+                unitScale,
                 rtcOffset: [rtcX, rtcY, rtcZ],
-                needsShift
+                needsShift,
+                usedSharedRtc: useShared
             };
         }
 
@@ -158,7 +185,6 @@ export async function parseIfcGeometry(
                 const raw = collection.takeMesh ? collection.takeMesh(i) : collection.get(i);
                 if (!raw) continue;
                 try {
-                    // geometryClass === 2 is instanced type definition geometry (hidden in Model mode)
                     if (raw.geometryClass === 2) continue;
 
                     const positions = raw.positions;
@@ -205,19 +231,22 @@ export async function parseIfcGeometry(
                 message: `Tessellating ${endJob.toLocaleString()} / ${totalJobs.toLocaleString()} elements...`
             });
 
-            // Yield to browser paint loop
             await new Promise((r) => setTimeout(r, 0));
         }
 
         onProgress?.({ phase: "done", percent: 100, message: "Loaded" });
         return {
             meshes,
+            alignmentLines,
+            gridLines,
             elementCount: distinctElements.size,
             totalTriangles,
             parseMs: Math.round(performance.now() - t0),
             engineVersion,
+            unitScale,
             rtcOffset: [rtcX, rtcY, rtcZ],
-            needsShift
+            needsShift,
+            usedSharedRtc: useShared
         };
     } finally {
         try {

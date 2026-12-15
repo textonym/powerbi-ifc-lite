@@ -20,7 +20,7 @@ import DataView = powerbi.DataView;
 
 import { VisualFormattingSettingsModel } from "./settings";
 import { parseIfcGeometry } from "./ifcEngine";
-import { extractStepMetadata } from "./stepMetadata";
+import { extractElementPropertiesOnDemand, extractStepMetadata } from "./stepMetadata";
 import { ColorMode, IfcScene, PbiElementBinding, SelectedElementInfo } from "./ifcScene";
 import { buildDemoIfcBytes } from "./demoIfc";
 import { unwrapIfcBytes } from "./ifczip";
@@ -48,6 +48,7 @@ interface ManagedModel {
     bimcollabDocId?: string;
     bimcollabConfig?: BimcollabConfig;
     cachedBytes?: Uint8Array;
+    unwrappedIfcBytes?: Uint8Array;
     status: ModelStatus;
     visible: boolean;
     progressPercent: number;
@@ -57,6 +58,9 @@ interface ManagedModel {
     meshCount: number;
     triangleCount: number;
     schema: string;
+    rtcSummary?: string;
+    alignmentSegments?: number;
+    gridSegments?: number;
     errorMessage?: string;
 }
 
@@ -67,6 +71,7 @@ interface ModelRowDom {
     progressBar: HTMLDivElement;
     progressMsg: HTMLDivElement;
     metricsRow: HTMLDivElement;
+    rtcRow: HTMLDivElement;
     hideBtn: HTMLButtonElement;
     loadBtn: HTMLButtonElement;
     fitBtn: HTMLButtonElement;
@@ -123,8 +128,10 @@ export class Visual implements IVisual {
     private dropOverlayEl: HTMLDivElement;
     private emptyStateEl: HTMLDivElement;
     private statsBadgeEl: HTMLDivElement;
+    private legendEl: HTMLDivElement;
     private inspectorEl: HTMLDivElement;
     private classPanelEl: HTMLDivElement;
+    private storeyPanelEl: HTMLDivElement;
     private sectionSliderWrapEl: HTMLDivElement;
 
     // Multi-file / folder inputs
@@ -171,6 +178,9 @@ export class Visual implements IVisual {
     private xRayOn = false;
     private wireframeOn = false;
     private sectionOn = false;
+    private autoFocusOn = true;
+    private lastPbiFocusSig = "";
+    private activeMeasureLabel = "Value";
     private colorMode: ColorMode = "ifc";
 
     constructor(options: VisualConstructorOptions) {
@@ -224,8 +234,10 @@ export class Visual implements IVisual {
         this.toolbarEl = this.buildToolbar();
         this.sectionSliderWrapEl = this.buildSectionSlider();
         this.classPanelEl = el("div", "ifc-class-panel ifc-hidden");
+        this.storeyPanelEl = el("div", "ifc-class-panel ifc-hidden");
         this.inspectorEl = el("div", "ifc-inspector ifc-hidden");
         this.statsBadgeEl = el("div", "ifc-stats-badge ifc-hidden");
+        this.legendEl = el("div", "ifc-legend ifc-hidden");
         this.emptyStateEl = this.buildEmptyState();
         this.dropOverlayEl = this.buildDropOverlay();
 
@@ -252,7 +264,9 @@ export class Visual implements IVisual {
         this.rootEl.appendChild(this.sectionSliderWrapEl);
         this.rootEl.appendChild(this.modelsDialogEl);
         this.rootEl.appendChild(this.classPanelEl);
+        this.rootEl.appendChild(this.storeyPanelEl);
         this.rootEl.appendChild(this.inspectorEl);
+        this.rootEl.appendChild(this.legendEl);
         this.rootEl.appendChild(this.statsBadgeEl);
         this.rootEl.appendChild(this.emptyStateEl);
         this.rootEl.appendChild(this.dropOverlayEl);
@@ -313,6 +327,8 @@ export class Visual implements IVisual {
             this.syncPowerQueryModels(dataView);
             if (this.scene.getLoadedModelCount() > 0) {
                 this.lastMatchedPbi = this.scene.applyPowerBiBindings(this.currentBindings);
+                this.renderLegend();
+                this.maybeAutoFocusMatchedPbi();
                 this.updateAggregateMetrics();
             }
 
@@ -511,6 +527,7 @@ export class Visual implements IVisual {
 
             const unwrapped = await unwrapIfcBytes(rawBytes);
             const ifcBytes = unwrapped.bytes;
+            model.unwrappedIfcBytes = ifcBytes;
 
             const [geomResult, metadata] = await Promise.all([
                 parseIfcGeometry(
@@ -530,7 +547,15 @@ export class Visual implements IVisual {
                 this.sharedRtcOffset = geomResult.rtcOffset;
             }
 
-            this.scene.addModel(model.id, model.name, geomResult.meshes, metadata, model.visible);
+            this.scene.addModel(
+                model.id,
+                model.name,
+                geomResult.meshes,
+                metadata,
+                model.visible,
+                geomResult.alignmentLines,
+                geomResult.gridLines
+            );
 
             model.status = "loaded";
             model.progressPercent = 100;
@@ -540,9 +565,20 @@ export class Visual implements IVisual {
             model.meshCount = geomResult.meshes.length;
             model.triangleCount = geomResult.totalTriangles;
             model.schema = metadata.schema || "IFC";
+            model.alignmentSegments = Math.floor((geomResult.alignmentLines?.length ?? 0) / 6);
+            model.gridSegments = Math.floor((geomResult.gridLines?.length ?? 0) / 6);
+            if (geomResult.needsShift) {
+                const [rx, ry, rz] = geomResult.rtcOffset;
+                const tag = geomResult.usedSharedRtc ? "shared RTC" : "own RTC";
+                model.rtcSummary = `Origin: (${Math.round(rx).toLocaleString()}, ${Math.round(ry).toLocaleString()}, ${Math.round(rz).toLocaleString()}) m • ${tag}`;
+            } else {
+                model.rtcSummary = "Origin: Local (0, 0, 0)";
+            }
 
             this.lastMatchedPbi = this.scene.applyPowerBiBindings(this.currentBindings);
+            this.renderLegend();
             this.rebuildClassPanel();
+            this.rebuildStoreyPanel();
             this.updateModelRowDom(model);
             this.updateAggregateMetrics();
             return true;
@@ -792,6 +828,8 @@ export class Visual implements IVisual {
         }
 
         const valueGroups = cat?.values?.grouped?.() ?? [];
+        const firstMeasureCol = cat?.values?.[0];
+        this.activeMeasureLabel = firstMeasureCol?.source?.displayName || "Value";
         const bindings: PbiElementBinding[] = [];
 
         for (let i = 0; i < idCol.values.length; i++) {
@@ -1048,6 +1086,17 @@ export class Visual implements IVisual {
         fitBtn.addEventListener("click", () => this.scene.fitToModel("iso"));
         bar.appendChild(fitBtn);
 
+        const autoFocusBtn = el("button", "ifc-btn ifc-btn-active", "Auto-Focus");
+        autoFocusBtn.title = "Automatically zoom to matched Power BI elements when filtering/selecting";
+        autoFocusBtn.addEventListener("click", () => {
+            this.autoFocusOn = !this.autoFocusOn;
+            autoFocusBtn.classList.toggle("ifc-btn-active", this.autoFocusOn);
+            if (this.autoFocusOn && this.lastMatchedPbi > 0) {
+                this.scene.fitToMatchedPbi();
+            }
+        });
+        bar.appendChild(autoFocusBtn);
+
         const topBtn = el("button", "ifc-btn", "Top");
         topBtn.title = "Top plan view";
         topBtn.addEventListener("click", () => this.scene.fitToModel("top"));
@@ -1085,6 +1134,7 @@ export class Visual implements IVisual {
         colorSelect.title = "Element coloring mode";
         const modes: Array<{ value: ColorMode; label: string }> = [
             { value: "ifc", label: "Color: IFC" },
+            { value: "model", label: "Color: Model" },
             { value: "type", label: "Color: Type" },
             { value: "pbi", label: "Color: PBI Data" }
         ];
@@ -1096,12 +1146,24 @@ export class Visual implements IVisual {
         colorSelect.addEventListener("change", () => {
             this.colorMode = colorSelect.value as ColorMode;
             this.scene.setColorMode(this.colorMode);
+            this.renderLegend();
         });
         bar.appendChild(colorSelect);
+
+        const storeysBtn = el("button", "ifc-btn", "Storeys");
+        storeysBtn.title = "Toggle visibility by storey / spatial part";
+        storeysBtn.addEventListener("click", () => {
+            this.classPanelEl.classList.add("ifc-hidden");
+            this.storeyPanelEl.classList.toggle("ifc-hidden");
+            storeysBtn.classList.toggle("ifc-btn-active", !this.storeyPanelEl.classList.contains("ifc-hidden"));
+        });
+        bar.appendChild(storeysBtn);
 
         const classesBtn = el("button", "ifc-btn", "Classes");
         classesBtn.title = "Toggle visibility by IFC class";
         classesBtn.addEventListener("click", () => {
+            this.storeyPanelEl.classList.add("ifc-hidden");
+            storeysBtn.classList.remove("ifc-btn-active");
             this.classPanelEl.classList.toggle("ifc-hidden");
             classesBtn.classList.toggle("ifc-btn-active", !this.classPanelEl.classList.contains("ifc-hidden"));
         });
@@ -1287,6 +1349,9 @@ export class Visual implements IVisual {
             const metricsRow = el("div", "ifc-model-metrics");
             card.appendChild(metricsRow);
 
+            const rtcRow = el("div", "ifc-model-rtc ifc-hidden");
+            card.appendChild(rtcRow);
+
             const ctrlRow = el("div", "ifc-model-controls");
 
             const hideBtn = el("button", "ifc-mini-btn", "Hide");
@@ -1322,6 +1387,7 @@ export class Visual implements IVisual {
                 progressBar,
                 progressMsg,
                 metricsRow,
+                rtcRow,
                 hideBtn,
                 loadBtn,
                 fitBtn
@@ -1368,6 +1434,21 @@ export class Visual implements IVisual {
             parts.push(model.schema);
         }
         dom.metricsRow.textContent = parts.join("  •  ");
+
+        // Coordinate / RTC & Alignment/Grid diagnostics line
+        if (model.rtcSummary) {
+            const extras: string[] = [model.rtcSummary];
+            if (model.alignmentSegments && model.alignmentSegments > 0) {
+                extras.push(`Alignment (${model.alignmentSegments} segs)`);
+            }
+            if (model.gridSegments && model.gridSegments > 0) {
+                extras.push(`Grid (${model.gridSegments} axes)`);
+            }
+            dom.rtcRow.textContent = extras.join("  •  ");
+            dom.rtcRow.classList.remove("ifc-hidden");
+        } else {
+            dom.rtcRow.classList.add("ifc-hidden");
+        }
 
         const isLoaded = model.status === "loaded";
         const isBusy = model.status === "loading" || model.status === "queued";
@@ -1624,6 +1705,32 @@ export class Visual implements IVisual {
         this.classPanelEl.appendChild(body);
     }
 
+    private rebuildStoreyPanel(): void {
+        this.storeyPanelEl.replaceChildren();
+        const header = el("div", "ifc-panel-header", "Storeys & Spatial Parts");
+        this.storeyPanelEl.appendChild(header);
+
+        const list = this.scene.getStoreyList();
+        const body = el("div", "ifc-class-list");
+        for (const item of list) {
+            const row = el("label", "ifc-class-row");
+            const cb = el("input");
+            cb.type = "checkbox";
+            cb.checked = item.visible;
+            cb.addEventListener("change", () => {
+                this.scene.toggleStoreyVisibility(item.storey);
+            });
+            const nameSpan = el("span", "ifc-class-name", item.storey);
+            nameSpan.title = item.storey;
+            const countSpan = el("span", "ifc-class-count", String(item.count));
+            row.appendChild(cb);
+            row.appendChild(nameSpan);
+            row.appendChild(countSpan);
+            body.appendChild(row);
+        }
+        this.storeyPanelEl.appendChild(body);
+    }
+
     private renderInspector(info: SelectedElementInfo): void {
         this.inspectorEl.replaceChildren();
 
@@ -1639,12 +1746,30 @@ export class Visual implements IVisual {
         header.appendChild(closeBtn);
         this.inspectorEl.appendChild(header);
 
+        // Quick Isolate / Hide / Show All element actions
+        const actionRow = el("div", "ifc-inspector-actions");
+        const isolateBtn = el("button", "ifc-mini-btn", "Isolate");
+        isolateBtn.addEventListener("click", () => this.scene.isolateSelected());
+        const hideBtn = el("button", "ifc-mini-btn", "Hide");
+        hideBtn.addEventListener("click", () => {
+            this.scene.hideSelected();
+            this.inspectorEl.classList.add("ifc-hidden");
+        });
+        const showAllBtn = el("button", "ifc-mini-btn", "Show All");
+        showAllBtn.addEventListener("click", () => this.scene.resetElementVisibility());
+        actionRow.appendChild(isolateBtn);
+        actionRow.appendChild(hideBtn);
+        actionRow.appendChild(showAllBtn);
+        this.inspectorEl.appendChild(actionRow);
+
+        const scrollBody = el("div", "ifc-inspector-scroll");
+
         const rows: Array<[string, string | undefined]> = [
             ["Model", info.modelName],
             ["IFC Type", info.ifcType],
             ["Express ID", `#${info.expressId}`],
             ["GlobalId", info.meta?.globalId],
-            ["Storey", info.meta?.storey],
+            ["Spatial", info.meta?.storey],
             ["Object Type", info.meta?.objectType],
             ["Tag", info.meta?.tag]
         ];
@@ -1660,11 +1785,89 @@ export class Visual implements IVisual {
             if (!v) continue;
             const row = el("div", "ifc-inspector-row");
             row.appendChild(el("span", "ifc-inspector-key", k));
-            row.appendChild(el("span", "ifc-inspector-val", v));
+            const valEl = el("span", "ifc-inspector-val", v);
+            valEl.title = v;
+            row.appendChild(valEl);
             table.appendChild(row);
         }
-        this.inspectorEl.appendChild(table);
+        scrollBody.appendChild(table);
+
+        // On-demand Property Sets (Pset_*) & Quantities (Qto_*)
+        const model = this.managedModels.find((m) => m.id === info.modelId);
+        if (model?.unwrappedIfcBytes) {
+            try {
+                const groups = extractElementPropertiesOnDemand(model.unwrappedIfcBytes, info.expressId);
+                for (const grp of groups) {
+                    const psetWrap = el("div", "ifc-pset-group");
+                    psetWrap.appendChild(el("div", "ifc-pset-title", grp.setName));
+                    for (const item of grp.items) {
+                        const prow = el("div", "ifc-inspector-row");
+                        const pk = el("span", "ifc-inspector-key", item.name);
+                        pk.title = item.name;
+                        const pv = el("span", "ifc-inspector-val", item.value);
+                        pv.title = item.value;
+                        prow.appendChild(pk);
+                        prow.appendChild(pv);
+                        psetWrap.appendChild(prow);
+                    }
+                    scrollBody.appendChild(psetWrap);
+                }
+            } catch {
+                // Non-fatal: keep base attributes visible
+            }
+        }
+
+        this.inspectorEl.appendChild(scrollBody);
         this.inspectorEl.classList.remove("ifc-hidden");
+    }
+
+    private maybeAutoFocusMatchedPbi(): void {
+        if (!this.autoFocusOn || this.lastMatchedPbi <= 0) return;
+        const totalElems = this.scene.getTotalElementCount();
+        // Only auto-focus when the Power BI filter narrows down to a subset (or single selection)
+        if (totalElems > 0 && this.lastMatchedPbi >= totalElems) return;
+
+        const sig = `${this.lastMatchedPbi}:${this.currentBindings.slice(0, 5).map((b) => b.key).join(",")}`;
+        if (sig === this.lastPbiFocusSig) return;
+        this.lastPbiFocusSig = sig;
+        this.scene.fitToMatchedPbi();
+    }
+
+    private renderLegend(): void {
+        this.legendEl.replaceChildren();
+        const info = this.scene.getPbiLegendInfo();
+        if (info.mode === "none") {
+            this.legendEl.classList.add("ifc-hidden");
+            return;
+        }
+
+        if (info.mode === "heatmap" && info.min !== undefined && info.max !== undefined) {
+            this.legendEl.appendChild(el("div", "ifc-legend-title", this.activeMeasureLabel));
+            this.legendEl.appendChild(el("div", "ifc-legend-ramp"));
+            const labels = el("div", "ifc-legend-minmax");
+            labels.appendChild(el("span", undefined, info.min.toLocaleString()));
+            labels.appendChild(el("span", undefined, info.max.toLocaleString()));
+            this.legendEl.appendChild(labels);
+            this.legendEl.classList.remove("ifc-hidden");
+            return;
+        }
+
+        if (info.mode === "category" && info.categories && info.categories.length > 0) {
+            this.legendEl.appendChild(el("div", "ifc-legend-title", "PBI Categories"));
+            const list = el("div", "ifc-legend-cats");
+            for (const c of info.categories) {
+                const row = el("div", "ifc-legend-cat-row");
+                const dot = el("span", "ifc-legend-dot");
+                dot.style.background = c.colorHex;
+                const lbl = el("span", "ifc-legend-cat-name", c.name);
+                lbl.title = c.name;
+                row.appendChild(dot);
+                row.appendChild(lbl);
+                list.appendChild(row);
+            }
+            this.legendEl.appendChild(list);
+            this.legendEl.classList.remove("ifc-hidden");
+        }
     }
 
     private showToast(msg: string, isError = false): void {

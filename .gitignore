@@ -12,6 +12,7 @@ ifcLiteViewer/webpack.statistics.*.html
 ifcLiteViewer/dist/
 bimcollabDocumentsConnector/dist/
 bimcollabDocumentsConnector/.staging/
+bimcollabIfcUploader/dist/
 
 # OS & IDE files
 .DS_Store
