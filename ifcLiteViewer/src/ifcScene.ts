@@ -52,6 +52,45 @@ export interface SelectedElementInfo {
     multiSelect?: boolean;
 }
 
+export interface HoverElementInfo {
+    clientX: number;
+    clientY: number;
+    modelId: string;
+    modelName: string;
+    expressId: number;
+    ifcType: string;
+    name: string;
+    globalId?: string;
+    pbi?: PbiElementBinding;
+    qaStatus?: "pass" | "fail" | "warning";
+}
+
+export interface MeasurementResult {
+    count: number;
+    distance: number;
+    dx: number;
+    dy: number;
+    dz: number;
+    pendingFirstPoint: boolean;
+}
+
+export interface ElementSearchMatch {
+    modelId: string;
+    modelName: string;
+    expressId: number;
+    ifcType: string;
+    name: string;
+    globalId?: string;
+    storey?: string;
+}
+
+export interface CameraBookmarkState {
+    pos: [number, number, number];
+    target: [number, number, number];
+}
+
+export type SectionAxis = "x" | "y" | "z";
+
 interface ElementSlice {
     expressId: number;
     ifcType: string;
@@ -147,8 +186,15 @@ export class IfcScene {
     private camera: THREE.PerspectiveCamera;
     private controls: OrbitControls;
     private rootModelGroup: THREE.Group;
+    private measureGroup: THREE.Group;
+    private bcfPinsGroup: THREE.Group;
     private gridHelper: THREE.GridHelper | null = null;
-    private clipPlane: THREE.Plane;
+    private clipPlanes: Record<SectionAxis, THREE.Plane>;
+    private sectionAxes: Record<SectionAxis, { enabled: boolean; ratio: number; flip: boolean }> = {
+        x: { enabled: false, ratio: 1.0, flip: false },
+        y: { enabled: true, ratio: 1.0, flip: false },
+        z: { enabled: false, ratio: 1.0, flip: false }
+    };
     private animFrameId: number | null = null;
     private disposed = false;
 
@@ -179,7 +225,9 @@ export class IfcScene {
     private xRayEnabled = false;
     private wireframeEnabled = false;
     private sectionEnabled = false;
-    private sectionRatio = 1.0;
+    private measureMode = false;
+    private measurePendingPoint: THREE.Vector3 | null = null;
+    private measureCount = 0;
 
     private config: SceneConfig = {
         backgroundColor: "#0f172a",
@@ -191,7 +239,13 @@ export class IfcScene {
 
     private raycaster = new THREE.Raycaster();
     private pointerDownPos = { x: 0, y: 0 };
+    private lastHoverTime = 0;
     private onSelectCallback: ((info: SelectedElementInfo | null) => void) | null = null;
+    private onHoverCallback: ((info: HoverElementInfo | null) => void) | null = null;
+    private onContextMenuCallback:
+        | ((info: SelectedElementInfo | null, clientX: number, clientY: number) => void)
+        | null = null;
+    private onMeasureCallback: ((res: MeasurementResult | null) => void) | null = null;
 
     constructor(container: HTMLElement) {
         this.container = container;
@@ -264,17 +318,44 @@ export class IfcScene {
         this.rootModelGroup = new THREE.Group();
         this.scene.add(this.rootModelGroup);
 
-        this.clipPlane = new THREE.Plane(new THREE.Vector3(0, -1, 0), 1000);
+        this.measureGroup = new THREE.Group();
+        this.scene.add(this.measureGroup);
+
+        this.bcfPinsGroup = new THREE.Group();
+        this.scene.add(this.bcfPinsGroup);
+
+        this.clipPlanes = {
+            x: new THREE.Plane(new THREE.Vector3(-1, 0, 0), 1000),
+            y: new THREE.Plane(new THREE.Vector3(0, -1, 0), 1000),
+            z: new THREE.Plane(new THREE.Vector3(0, 0, -1), 1000)
+        };
 
         this.renderer.domElement.addEventListener("pointerdown", this.handlePointerDown);
         this.renderer.domElement.addEventListener("pointerup", this.handlePointerUp);
+        this.renderer.domElement.addEventListener("pointermove", this.handlePointerMove);
+        this.renderer.domElement.addEventListener("pointerleave", this.handlePointerLeave);
         this.renderer.domElement.addEventListener("dblclick", this.handleDoubleClick);
+        this.renderer.domElement.addEventListener("contextmenu", this.handleContextMenu);
 
         this.startLoop();
     }
 
     public setOnSelect(cb: (info: SelectedElementInfo | null) => void): void {
         this.onSelectCallback = cb;
+    }
+
+    public setOnHover(cb: (info: HoverElementInfo | null) => void): void {
+        this.onHoverCallback = cb;
+    }
+
+    public setOnContextMenu(
+        cb: (info: SelectedElementInfo | null, clientX: number, clientY: number) => void
+    ): void {
+        this.onContextMenuCallback = cb;
+    }
+
+    public setOnMeasure(cb: (res: MeasurementResult | null) => void): void {
+        this.onMeasureCallback = cb;
     }
 
     public updateConfig(next: Partial<SceneConfig>): void {
@@ -788,14 +869,153 @@ export class IfcScene {
         this.applyVisibilityAndStyles();
     }
 
-    public setSectionCut(enabled: boolean, ratio?: number): void {
+    public setSectionCut(
+        enabled: boolean,
+        axis?: SectionAxis,
+        ratio?: number,
+        flip?: boolean,
+        axisEnabled?: boolean
+    ): void {
         this.sectionEnabled = enabled;
-        if (ratio !== undefined) {
-            this.sectionRatio = Math.max(0.02, Math.min(1.0, ratio));
+        if (axis) {
+            const st = this.sectionAxes[axis];
+            if (ratio !== undefined) st.ratio = Math.max(0.02, Math.min(1.0, ratio));
+            if (flip !== undefined) st.flip = flip;
+            if (axisEnabled !== undefined) st.enabled = axisEnabled;
         }
         this.renderer.localClippingEnabled = enabled;
         this.updateClipPlaneConstant();
         this.applyVisibilityAndStyles();
+    }
+
+    public resetSectionBox(): void {
+        this.sectionAxes = {
+            x: { enabled: false, ratio: 1.0, flip: false },
+            y: { enabled: true, ratio: 1.0, flip: false },
+            z: { enabled: false, ratio: 1.0, flip: false }
+        };
+        this.updateClipPlaneConstant();
+        this.applyVisibilityAndStyles();
+    }
+
+    public setMeasureMode(enabled: boolean): void {
+        this.measureMode = enabled;
+        this.measurePendingPoint = null;
+        this.renderer.domElement.style.cursor = enabled ? "crosshair" : "grab";
+        if (!enabled) {
+            this.onMeasureCallback?.(null);
+        }
+    }
+
+    public clearMeasurements(): void {
+        this.measurePendingPoint = null;
+        this.measureCount = 0;
+        while (this.measureGroup.children.length > 0) {
+            const child = this.measureGroup.children.pop()!;
+            const obj = child as THREE.Mesh | THREE.Line;
+            obj.geometry?.dispose();
+            if (Array.isArray(obj.material)) {
+                obj.material.forEach((m) => m.dispose());
+            } else {
+                obj.material?.dispose();
+            }
+        }
+        this.onMeasureCallback?.(null);
+        this.requestRender();
+    }
+
+    public searchElements(query: string, limit = 120): ElementSearchMatch[] {
+        const q = query.trim().toLowerCase();
+        if (!q) return [];
+        const matches: ElementSearchMatch[] = [];
+
+        for (const entry of this.models.values()) {
+            const seen = new Set<number>();
+            for (const slice of entry.slices) {
+                if (seen.has(slice.expressId)) continue;
+                seen.add(slice.expressId);
+                const meta = entry.metadata.byExpressId.get(slice.expressId);
+                const name = meta?.name || slice.ifcType;
+                const gid = meta?.globalId || "";
+                const hay = `${name} ${slice.ifcType} ${gid} #${slice.expressId} ${meta?.tag || ""} ${meta?.objectType || ""} ${slice.storey}`.toLowerCase();
+                if (hay.includes(q)) {
+                    matches.push({
+                        modelId: entry.id,
+                        modelName: entry.name,
+                        expressId: slice.expressId,
+                        ifcType: slice.ifcType,
+                        name,
+                        globalId: gid || undefined,
+                        storey: slice.storey !== "Unassigned" ? slice.storey : undefined
+                    });
+                    if (matches.length >= limit) return matches;
+                }
+            }
+        }
+        return matches;
+    }
+
+    public getCameraState(): CameraBookmarkState {
+        return {
+            pos: [this.camera.position.x, this.camera.position.y, this.camera.position.z],
+            target: [this.controls.target.x, this.controls.target.y, this.controls.target.z]
+        };
+    }
+
+    public setCameraState(state: CameraBookmarkState, animate = true): void {
+        const endPos = new THREE.Vector3(state.pos[0], state.pos[1], state.pos[2]);
+        const endTarget = new THREE.Vector3(state.target[0], state.target[1], state.target[2]);
+        if (animate) {
+            this.cameraAnim = {
+                startPos: this.camera.position.clone(),
+                endPos,
+                startTarget: this.controls.target.clone(),
+                endTarget,
+                startTime: performance.now(),
+                durationMs: 380
+            };
+        } else {
+            this.cameraAnim = null;
+            this.camera.position.copy(endPos);
+            this.controls.target.copy(endTarget);
+            this.controls.update();
+        }
+        this.requestRender();
+    }
+
+    public setBcfPins(
+        pins: Array<{ id: string; pos: [number, number, number]; active?: boolean }>
+    ): void {
+        this.clearBcfPins();
+        if (pins.length === 0) return;
+
+        const sceneSize = new THREE.Vector3();
+        const span = !this.totalBounds.isEmpty()
+            ? (this.totalBounds.getSize(sceneSize), Math.max(sceneSize.x, sceneSize.y, sceneSize.z, 10))
+            : 25;
+        const radius = Math.max(0.18, Math.min(span * 0.012, 1.5));
+
+        for (const pin of pins) {
+            const geom = new THREE.SphereGeometry(radius, 14, 14);
+            const mat = new THREE.MeshBasicMaterial({
+                color: pin.active ? 0xfbbf24 : 0xef4444,
+                depthTest: false
+            });
+            const mesh = new THREE.Mesh(geom, mat);
+            mesh.position.set(pin.pos[0], pin.pos[1], pin.pos[2]);
+            mesh.renderOrder = 999;
+            this.bcfPinsGroup.add(mesh);
+        }
+        this.requestRender();
+    }
+
+    public clearBcfPins(): void {
+        while (this.bcfPinsGroup.children.length > 0) {
+            const child = this.bcfPinsGroup.children.pop() as THREE.Mesh;
+            child.geometry?.dispose();
+            (child.material as THREE.Material)?.dispose();
+        }
+        this.requestRender();
     }
 
     public fitToModel(preset: "iso" | "top" | "front" = "iso", modelId?: string): void {
@@ -993,7 +1213,12 @@ export class IfcScene {
         }
         this.renderer.domElement.removeEventListener("pointerdown", this.handlePointerDown);
         this.renderer.domElement.removeEventListener("pointerup", this.handlePointerUp);
+        this.renderer.domElement.removeEventListener("pointermove", this.handlePointerMove);
+        this.renderer.domElement.removeEventListener("pointerleave", this.handlePointerLeave);
         this.renderer.domElement.removeEventListener("dblclick", this.handleDoubleClick);
+        this.renderer.domElement.removeEventListener("contextmenu", this.handleContextMenu);
+        this.clearMeasurements();
+        this.clearBcfPins();
         this.clearAllModels();
         if (this.gridHelper) {
             this.scene.remove(this.gridHelper);
@@ -1182,11 +1407,31 @@ export class IfcScene {
         this.gridHelper = grid;
     }
 
+    private getActiveClipPlanes(): THREE.Plane[] {
+        if (!this.sectionEnabled) return [];
+        const active: THREE.Plane[] = [];
+        if (this.sectionAxes.x.enabled) active.push(this.clipPlanes.x);
+        if (this.sectionAxes.y.enabled) active.push(this.clipPlanes.y);
+        if (this.sectionAxes.z.enabled) active.push(this.clipPlanes.z);
+        return active;
+    }
+
     private updateClipPlaneConstant(): void {
-        if (!this.totalBounds.isEmpty()) {
-            const minY = this.totalBounds.min.y;
-            const maxY = this.totalBounds.max.y;
-            this.clipPlane.constant = minY + (maxY - minY) * this.sectionRatio + 0.05;
+        if (this.totalBounds.isEmpty()) return;
+        const axes: SectionAxis[] = ["x", "y", "z"];
+        for (const axis of axes) {
+            const st = this.sectionAxes[axis];
+            const minV = this.totalBounds.min[axis];
+            const maxV = this.totalBounds.max[axis];
+            const cutPos = minV + (maxV - minV) * st.ratio;
+            const plane = this.clipPlanes[axis];
+            const dir = st.flip ? 1 : -1;
+            plane.normal.set(
+                axis === "x" ? dir : 0,
+                axis === "y" ? dir : 0,
+                axis === "z" ? dir : 0
+            );
+            plane.constant = st.flip ? -cutPos + 0.05 : cutPos + 0.05;
         }
     }
 
@@ -1197,7 +1442,7 @@ export class IfcScene {
     private applyVisibilityAndStyles(): void {
         const highlightCol = new THREE.Color(this.config.highlightColor);
         const tmpCol = new THREE.Color();
-        const clipPlanes = this.sectionEnabled ? [this.clipPlane] : [];
+        const clipPlanes = this.getActiveClipPlanes();
         const hasMatchedPbi = this.hasPbiFilter && this.pbiByElemKey.size > 0;
         const [minM, maxM] = this.pbiMeasureRange;
         const spanM = maxM > minM ? maxM - minM : 1;
@@ -1371,11 +1616,12 @@ export class IfcScene {
             if (entry.transparentMesh.visible) pickTargets.push(entry.transparentMesh);
         }
 
+        const activePlanes = this.getActiveClipPlanes();
         const hits = this.raycaster.intersectObjects(pickTargets, false);
         const validHit = hits.find(
             (h) =>
                 h.faceIndex !== undefined &&
-                (!this.sectionEnabled || this.clipPlane.distanceToPoint(h.point) >= 0)
+                activePlanes.every((p) => p.distanceToPoint(h.point) >= 0)
         );
         if (!validHit || validHit.faceIndex === undefined) return null;
 
@@ -1399,16 +1645,78 @@ export class IfcScene {
         };
     }
 
+    private addMeasureMarker(point: THREE.Vector3, colorHex: number): void {
+        const sceneSize = new THREE.Vector3();
+        const span = !this.totalBounds.isEmpty()
+            ? (this.totalBounds.getSize(sceneSize), Math.max(sceneSize.x, sceneSize.y, sceneSize.z, 5))
+            : 15;
+        const r = Math.max(0.06, Math.min(span * 0.005, 0.45));
+        const geom = new THREE.SphereGeometry(r, 12, 12);
+        const mat = new THREE.MeshBasicMaterial({ color: colorHex, depthTest: false });
+        const dot = new THREE.Mesh(geom, mat);
+        dot.position.copy(point);
+        dot.renderOrder = 999;
+        this.measureGroup.add(dot);
+    }
+
+    private handleMeasureClick(point: THREE.Vector3): void {
+        if (!this.measurePendingPoint) {
+            this.measurePendingPoint = point.clone();
+            this.addMeasureMarker(point, 0x38bdf8);
+            this.onMeasureCallback?.({
+                count: this.measureCount,
+                distance: 0,
+                dx: 0,
+                dy: 0,
+                dz: 0,
+                pendingFirstPoint: true
+            });
+            this.requestRender();
+            return;
+        }
+
+        const p1 = this.measurePendingPoint;
+        const p2 = point.clone();
+        this.measurePendingPoint = null;
+        this.measureCount++;
+
+        this.addMeasureMarker(p2, 0xfbbf24);
+        const lineGeom = new THREE.BufferGeometry().setFromPoints([p1, p2]);
+        const lineMat = new THREE.LineBasicMaterial({ color: 0xfbbf24, depthTest: false });
+        const line = new THREE.Line(lineGeom, lineMat);
+        line.renderOrder = 998;
+        this.measureGroup.add(line);
+
+        this.onMeasureCallback?.({
+            count: this.measureCount,
+            distance: p1.distanceTo(p2),
+            dx: Math.abs(p2.x - p1.x),
+            dy: Math.abs(p2.y - p1.y),
+            dz: Math.abs(p2.z - p1.z),
+            pendingFirstPoint: false
+        });
+        this.requestRender();
+    }
+
     private handlePointerDown = (ev: PointerEvent): void => {
+        if (ev.button !== 0) return;
         this.pointerDownPos = { x: ev.clientX, y: ev.clientY };
     };
 
     private handlePointerUp = (ev: PointerEvent): void => {
+        if (ev.button !== 0) return;
         const dx = ev.clientX - this.pointerDownPos.x;
         const dy = ev.clientY - this.pointerDownPos.y;
         if (Math.hypot(dx, dy) > 5) return;
 
         const hit = this.raycastAtClientPoint(ev.clientX, ev.clientY);
+        if (this.measureMode) {
+            if (hit) {
+                this.handleMeasureClick(hit.point);
+            }
+            return;
+        }
+
         if (!hit) {
             this.selectedKey = null;
             this.applyVisibilityAndStyles();
@@ -1428,6 +1736,57 @@ export class IfcScene {
             pbi: this.pbiByElemKey.get(hit.key),
             multiSelect: ev.ctrlKey || ev.metaKey
         });
+    };
+
+    private handlePointerMove = (ev: PointerEvent): void => {
+        if (this.controlsActive || !this.onHoverCallback || this.models.size === 0) return;
+        const now = performance.now();
+        if (now - this.lastHoverTime < 65) return;
+        this.lastHoverTime = now;
+
+        const hit = this.raycastAtClientPoint(ev.clientX, ev.clientY);
+        if (!hit) {
+            this.onHoverCallback(null);
+            return;
+        }
+        const meta = hit.entry.metadata.byExpressId.get(hit.slice.expressId);
+        this.onHoverCallback({
+            clientX: ev.clientX,
+            clientY: ev.clientY,
+            modelId: hit.modelId,
+            modelName: hit.entry.name,
+            expressId: hit.slice.expressId,
+            ifcType: hit.slice.ifcType,
+            name: meta?.name || hit.slice.ifcType,
+            globalId: meta?.globalId,
+            pbi: this.pbiByElemKey.get(hit.key),
+            qaStatus: this.qaStatusByElemKey.get(hit.key)
+        });
+    };
+
+    private handlePointerLeave = (): void => {
+        this.onHoverCallback?.(null);
+    };
+
+    private handleContextMenu = (ev: MouseEvent): void => {
+        ev.preventDefault();
+        if (!this.onContextMenuCallback) return;
+        const hit = this.raycastAtClientPoint(ev.clientX, ev.clientY);
+        if (!hit) {
+            this.onContextMenuCallback(null, ev.clientX, ev.clientY);
+            return;
+        }
+        this.selectedKey = hit.key;
+        this.applyVisibilityAndStyles();
+        const info: SelectedElementInfo = {
+            modelId: hit.modelId,
+            modelName: hit.entry.name,
+            expressId: hit.slice.expressId,
+            ifcType: hit.slice.ifcType,
+            meta: hit.entry.metadata.byExpressId.get(hit.slice.expressId),
+            pbi: this.pbiByElemKey.get(hit.key)
+        };
+        this.onContextMenuCallback(info, ev.clientX, ev.clientY);
     };
 
     private handleDoubleClick = (ev: MouseEvent): void => {

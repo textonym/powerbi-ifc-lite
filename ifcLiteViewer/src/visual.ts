@@ -21,7 +21,17 @@ import DataView = powerbi.DataView;
 import { VisualFormattingSettingsModel } from "./settings";
 import { parseIfcGeometry } from "./ifcEngine";
 import { extractElementPropertiesOnDemand, extractStepMetadata, uuidToIfcGuid } from "./stepMetadata";
-import { ColorMode, IfcScene, PbiElementBinding, SelectedElementInfo } from "./ifcScene";
+import {
+    CameraBookmarkState,
+    ColorMode,
+    HoverElementInfo,
+    IfcScene,
+    MeasurementResult,
+    PbiElementBinding,
+    SectionAxis,
+    SelectedElementInfo
+} from "./ifcScene";
+import { BcfTopic, parseBcfArchive } from "./bcfParser";
 import { buildDemoIfcBytes } from "./demoIfc";
 import { unwrapIfcBytes } from "./ifczip";
 import {
@@ -137,22 +147,41 @@ export class Visual implements IVisual {
     private toolbarEl: HTMLDivElement;
     private modelsBtnEl: HTMLButtonElement;
     private focusBtnEl: HTMLButtonElement;
+    private measureBtnEl: HTMLButtonElement;
+    private searchBtnEl: HTMLButtonElement;
+    private viewsBtnEl: HTMLButtonElement;
     private qaBtnEl: HTMLButtonElement;
     private colorSelectEl: HTMLSelectElement;
     private dropOverlayEl: HTMLDivElement;
     private emptyStateEl: HTMLDivElement;
     private statsBadgeEl: HTMLDivElement;
     private legendEl: HTMLDivElement;
+    private tooltipEl: HTMLDivElement;
+    private measureBarEl: HTMLDivElement;
+    private measureReadoutEl: HTMLSpanElement;
     private inspectorEl: HTMLDivElement;
     private classPanelEl: HTMLDivElement;
     private storeyPanelEl: HTMLDivElement;
+    private searchPanelEl: HTMLDivElement;
+    private searchInputEl: HTMLInputElement;
+    private searchResultsEl: HTMLDivElement;
+    private viewsPanelEl: HTMLDivElement;
+    private viewNameInputEl: HTMLInputElement;
+    private viewsListEl: HTMLDivElement;
+    private bcfListEl: HTMLDivElement;
     private qaPanelEl: HTMLDivElement;
     private sectionSliderWrapEl: HTMLDivElement;
 
-    // Multi-file / folder / QA JSON inputs
+    // Multi-file / folder / QA JSON / BCF inputs
     private multiFileInputEl: HTMLInputElement;
     private folderInputEl: HTMLInputElement;
     private qaJsonInputEl: HTMLInputElement;
+    private bcfInputEl: HTMLInputElement;
+
+    // Bookmarks & BCF state
+    private savedViews: Array<{ id: string; name: string; state: CameraBookmarkState }> = [];
+    private bcfTopics: BcfTopic[] = [];
+    private activeBcfGuid: string | null = null;
 
     // QA Panel DOM & state
     private qaRuleBannerEl: HTMLDivElement;
@@ -210,6 +239,7 @@ export class Visual implements IVisual {
     private xRayOn = false;
     private wireframeOn = false;
     private sectionOn = false;
+    private measureOn = false;
     private autoFocusOn = true;
     private lastPbiFocusSig = "";
     private activeMeasureLabel = "Value";
@@ -274,16 +304,42 @@ export class Visual implements IVisual {
         });
         this.rootEl.appendChild(this.qaJsonInputEl);
 
+        // Hidden BCF / BCFZIP picker
+        this.bcfInputEl = el("input", "ifc-hidden-input");
+        this.bcfInputEl.type = "file";
+        this.bcfInputEl.accept = ".bcf,.bcfzip,.BCF,.BCFZIP";
+        this.bcfInputEl.addEventListener("change", () => {
+            const file = this.bcfInputEl.files?.[0];
+            if (file) {
+                void this.handleBcfFile(file);
+                this.bcfInputEl.value = "";
+            }
+        });
+        this.rootEl.appendChild(this.bcfInputEl);
+
         // Build UI layers
         this.modelsBtnEl = el("button", "ifc-btn", "Models (0)");
         this.syncPbiBtnEl = el("button", "ifc-btn ifc-btn-nexus", "Sync PBI");
         this.focusBtnEl = el("button", "ifc-btn", "Focus");
+        this.measureBtnEl = el("button", "ifc-btn", "Measure");
+        this.searchBtnEl = el("button", "ifc-btn", "Search");
+        this.viewsBtnEl = el("button", "ifc-btn", "Views");
         this.qaBtnEl = el("button", "ifc-btn", "QA Check");
         this.colorSelectEl = el("select", "ifc-select");
         this.toolbarEl = this.buildToolbar();
         this.sectionSliderWrapEl = this.buildSectionSlider();
+        this.measureReadoutEl = el("span", "ifc-measure-readout", "Click 1st point on any 3D element...");
+        this.measureBarEl = this.buildMeasureBar();
+        this.tooltipEl = el("div", "ifc-tooltip ifc-hidden");
         this.classPanelEl = el("div", "ifc-class-panel ifc-hidden");
         this.storeyPanelEl = el("div", "ifc-class-panel ifc-hidden");
+        this.searchInputEl = el("input", "ifc-input");
+        this.searchResultsEl = el("div", "ifc-qa-issues");
+        this.searchPanelEl = this.buildSearchPanel();
+        this.viewNameInputEl = el("input", "ifc-input");
+        this.viewsListEl = el("div", "ifc-views-list");
+        this.bcfListEl = el("div", "ifc-views-list");
+        this.viewsPanelEl = this.buildViewsPanel();
         this.qaRuleBannerEl = el("div", "ifc-qa-rule-banner", "Load a SOMtoolkit (.SOMjson), bSDD, or custom QA JSON rulebook to validate loaded IFCs.");
         this.qaSummaryEl = el("div", "ifc-models-summary ifc-hidden");
         this.qaActionsRowEl = el("div", "ifc-models-actions ifc-hidden");
@@ -321,13 +377,17 @@ export class Visual implements IVisual {
 
         this.rootEl.appendChild(this.toolbarEl);
         this.rootEl.appendChild(this.sectionSliderWrapEl);
+        this.rootEl.appendChild(this.measureBarEl);
         this.rootEl.appendChild(this.modelsDialogEl);
         this.rootEl.appendChild(this.qaPanelEl);
+        this.rootEl.appendChild(this.searchPanelEl);
+        this.rootEl.appendChild(this.viewsPanelEl);
         this.rootEl.appendChild(this.classPanelEl);
         this.rootEl.appendChild(this.storeyPanelEl);
         this.rootEl.appendChild(this.inspectorEl);
         this.rootEl.appendChild(this.legendEl);
         this.rootEl.appendChild(this.statsBadgeEl);
+        this.rootEl.appendChild(this.tooltipEl);
         this.rootEl.appendChild(this.emptyStateEl);
         this.rootEl.appendChild(this.dropOverlayEl);
         this.target.appendChild(this.rootEl);
@@ -335,6 +395,9 @@ export class Visual implements IVisual {
         // Initialize 3D Three.js scene
         this.scene = new IfcScene(this.viewportEl);
         this.scene.setOnSelect((info) => this.handleElementSelected(info));
+        this.scene.setOnHover((info) => this.handleElementHovered(info));
+        this.scene.setOnContextMenu((info, x, y) => this.handleContextMenu(info, x, y));
+        this.scene.setOnMeasure((res) => this.handleMeasureUpdate(res));
 
         // Drag-and-drop support for multiple .ifc/.ifczip files & folders
         this.wireDragAndDrop();
@@ -411,6 +474,11 @@ export class Visual implements IVisual {
     }
 
     private handleKeyDown = (ev: KeyboardEvent): void => {
+        if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k") {
+            ev.preventDefault();
+            this.openSearchPanel(true);
+            return;
+        }
         const tag = (ev.target as HTMLElement | null)?.tagName;
         if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
         if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
@@ -425,11 +493,18 @@ export class Visual implements IVisual {
         } else if (key === "f" && ev.shiftKey) {
             ev.preventDefault();
             this.toggleFocusMode();
+        } else if (key === "m") {
+            ev.preventDefault();
+            this.toggleMeasureMode();
         } else if (key === "r" || key === "home") {
             ev.preventDefault();
             this.scene.fitToModel("iso");
         } else if (key === "escape") {
             ev.preventDefault();
+            if (this.measureOn) {
+                this.toggleMeasureMode(false);
+                return;
+            }
             this.scene.resetElementVisibility();
             this.scene.clearSelection();
             this.syncFocusButtonState();
@@ -1152,14 +1227,7 @@ export class Visual implements IVisual {
         this.projectBannerEl.classList.remove("ifc-hidden");
     }
 
-    private handleElementSelected(info: SelectedElementInfo | null): void {
-        if (!info) {
-            this.inspectorEl.classList.add("ifc-hidden");
-            void this.selectionManager.clear();
-            return;
-        }
-
-        // Resolve Power BI SelectionId from active binding OR cached full-table GUID map
+    private resolveSelectionId(info: SelectedElementInfo): ISelectionId | undefined {
         let selId = info.pbi?.selectionId as ISelectionId | undefined;
         if (!selId && info.meta?.globalId) {
             selId = this.selectionIdByGuid.get(info.meta.globalId);
@@ -1169,15 +1237,81 @@ export class Visual implements IVisual {
                 this.selectionIdByGuid.get(String(info.expressId)) ??
                 this.selectionIdByGuid.get(`#${info.expressId}`);
         }
+        return selId;
+    }
 
+    private handleElementSelected(info: SelectedElementInfo | null): void {
+        if (!info) {
+            this.inspectorEl.classList.add("ifc-hidden");
+            void this.selectionManager.clear();
+            return;
+        }
+
+        const selId = this.resolveSelectionId(info);
         if (selId) {
             void this.selectionManager.select(selId, Boolean(info.multiSelect));
         } else if (this.selectionIdByGuid.size > 0) {
-            // Clicked element is not in the Power BI table -> clear stale table filter
             void this.selectionManager.clear();
         }
 
         this.renderInspector(info, Boolean(selId));
+    }
+
+    private handleElementHovered(info: HoverElementInfo | null): void {
+        if (!info) {
+            this.tooltipEl.classList.add("ifc-hidden");
+            return;
+        }
+        this.tooltipEl.replaceChildren();
+        this.tooltipEl.appendChild(el("div", "ifc-tooltip-title", info.name));
+        const subParts = [info.ifcType, `#${info.expressId}`];
+        if (info.globalId) subParts.push(info.globalId);
+        this.tooltipEl.appendChild(el("div", "ifc-tooltip-sub", subParts.join("  •  ")));
+
+        const extraParts: string[] = [];
+        if (info.pbi?.category) extraParts.push(info.pbi.category);
+        if (info.pbi?.measure !== undefined) extraParts.push(`${this.activeMeasureLabel}: ${info.pbi.measure.toLocaleString()}`);
+        if (info.qaStatus) extraParts.push(`QA: ${info.qaStatus.toUpperCase()}`);
+        if (extraParts.length > 0) {
+            this.tooltipEl.appendChild(el("div", "ifc-tooltip-extra", extraParts.join("  •  ")));
+        }
+
+        const rect = this.rootEl.getBoundingClientRect();
+        const x = Math.min(rect.width - 230, Math.max(8, info.clientX - rect.left + 14));
+        const y = Math.min(rect.height - 72, Math.max(54, info.clientY - rect.top + 14));
+        this.tooltipEl.style.left = `${x}px`;
+        this.tooltipEl.style.top = `${y}px`;
+        this.tooltipEl.classList.remove("ifc-hidden");
+    }
+
+    private handleContextMenu(info: SelectedElementInfo | null, clientX: number, clientY: number): void {
+        if (info) {
+            const selId = this.resolveSelectionId(info);
+            this.renderInspector(info, Boolean(selId));
+            void this.selectionManager.showContextMenu(selId ?? {}, { x: clientX, y: clientY });
+        } else {
+            void this.selectionManager.showContextMenu({}, { x: clientX, y: clientY });
+        }
+    }
+
+    private handleMeasureUpdate(res: MeasurementResult | null): void {
+        if (!res) {
+            this.measureReadoutEl.textContent = "Click 1st point on any 3D element...";
+            return;
+        }
+        if (res.pendingFirstPoint) {
+            this.measureReadoutEl.textContent = "Point 1 placed — click 2nd point to measure distance...";
+            return;
+        }
+        this.measureReadoutEl.textContent =
+            `#${res.count}  Dist: ${res.distance.toFixed(2)} m  •  ΔX: ${res.dx.toFixed(2)} m  ΔY: ${res.dy.toFixed(2)} m  ΔZ: ${res.dz.toFixed(2)} m`;
+    }
+
+    private toggleMeasureMode(force?: boolean): void {
+        this.measureOn = force !== undefined ? force : !this.measureOn;
+        this.measureBtnEl.classList.toggle("ifc-btn-active", this.measureOn);
+        this.measureBarEl.classList.toggle("ifc-hidden", !this.measureOn);
+        this.scene.setMeasureMode(this.measureOn);
     }
 
     // ------------------------------------------------------------------
@@ -1246,7 +1380,7 @@ export class Visual implements IVisual {
         bar.appendChild(topBtn);
 
         const sectionBtn = el("button", "ifc-btn", "Section");
-        sectionBtn.title = "Toggle horizontal Y-axis section cut";
+        sectionBtn.title = "Toggle X / Y / Z multi-axis section box";
         sectionBtn.addEventListener("click", () => {
             this.sectionOn = !this.sectionOn;
             sectionBtn.classList.toggle("ifc-btn-active", this.sectionOn);
@@ -1254,6 +1388,10 @@ export class Visual implements IVisual {
             this.scene.setSectionCut(this.sectionOn);
         });
         bar.appendChild(sectionBtn);
+
+        this.measureBtnEl.title = "Measure point-to-point 3D distance in meters (M)";
+        this.measureBtnEl.addEventListener("click", () => this.toggleMeasureMode());
+        bar.appendChild(this.measureBtnEl);
 
         const xrayBtn = el("button", "ifc-btn", "X-Ray");
         xrayBtn.title = "Toggle X-Ray transparency";
@@ -1313,6 +1451,20 @@ export class Visual implements IVisual {
             classesBtn.classList.toggle("ifc-btn-active", !this.classPanelEl.classList.contains("ifc-hidden"));
         });
         bar.appendChild(classesBtn);
+
+        this.searchBtnEl.title = "Search elements by Name, GlobalId, Tag, or IfcType (Ctrl+K)";
+        this.searchBtnEl.addEventListener("click", () => {
+            const willOpen = this.searchPanelEl.classList.contains("ifc-hidden");
+            this.openSearchPanel(willOpen);
+        });
+        bar.appendChild(this.searchBtnEl);
+
+        this.viewsBtnEl.title = "Saved Camera Views & BCF / BCFZIP Viewpoints";
+        this.viewsBtnEl.addEventListener("click", () => {
+            const willOpen = this.viewsPanelEl.classList.contains("ifc-hidden");
+            this.openViewsPanel(willOpen);
+        });
+        bar.appendChild(this.viewsBtnEl);
 
         this.qaBtnEl.title = "Run Model Quality Check (SOMtoolkit / bSDD / JSON) across loaded IFCs";
         this.qaBtnEl.addEventListener("click", () => {
@@ -1469,9 +1621,260 @@ export class Visual implements IVisual {
         if (open) {
             this.classPanelEl.classList.add("ifc-hidden");
             this.storeyPanelEl.classList.add("ifc-hidden");
+            this.searchPanelEl.classList.add("ifc-hidden");
+            this.searchBtnEl.classList.remove("ifc-btn-active");
+            this.viewsPanelEl.classList.add("ifc-hidden");
+            this.viewsBtnEl.classList.remove("ifc-btn-active");
         }
         this.qaPanelEl.classList.toggle("ifc-hidden", !open);
         this.qaBtnEl.classList.toggle("ifc-btn-active", open);
+    }
+
+    private openSearchPanel(open: boolean): void {
+        if (open) {
+            this.classPanelEl.classList.add("ifc-hidden");
+            this.storeyPanelEl.classList.add("ifc-hidden");
+            this.qaPanelEl.classList.add("ifc-hidden");
+            this.qaBtnEl.classList.remove("ifc-btn-active");
+            this.viewsPanelEl.classList.add("ifc-hidden");
+            this.viewsBtnEl.classList.remove("ifc-btn-active");
+        }
+        this.searchPanelEl.classList.toggle("ifc-hidden", !open);
+        this.searchBtnEl.classList.toggle("ifc-btn-active", open);
+        if (open) {
+            setTimeout(() => this.searchInputEl.focus(), 20);
+        }
+    }
+
+    private openViewsPanel(open: boolean): void {
+        if (open) {
+            this.classPanelEl.classList.add("ifc-hidden");
+            this.storeyPanelEl.classList.add("ifc-hidden");
+            this.qaPanelEl.classList.add("ifc-hidden");
+            this.qaBtnEl.classList.remove("ifc-btn-active");
+            this.searchPanelEl.classList.add("ifc-hidden");
+            this.searchBtnEl.classList.remove("ifc-btn-active");
+        }
+        this.viewsPanelEl.classList.toggle("ifc-hidden", !open);
+        this.viewsBtnEl.classList.toggle("ifc-btn-active", open);
+    }
+
+    private buildMeasureBar(): HTMLDivElement {
+        const bar = el("div", "ifc-measure-bar ifc-hidden");
+        bar.appendChild(el("span", "ifc-measure-badge", "MEASURE"));
+        bar.appendChild(this.measureReadoutEl);
+        const clearBtn = el("button", "ifc-mini-btn", "Clear");
+        clearBtn.style.flex = "0 0 auto";
+        clearBtn.addEventListener("click", () => this.scene.clearMeasurements());
+        const doneBtn = el("button", "ifc-mini-btn", "Done");
+        doneBtn.style.flex = "0 0 auto";
+        doneBtn.addEventListener("click", () => this.toggleMeasureMode(false));
+        bar.appendChild(clearBtn);
+        bar.appendChild(doneBtn);
+        return bar;
+    }
+
+    private buildSearchPanel(): HTMLDivElement {
+        const panel = el("div", "ifc-qa-panel ifc-hidden");
+        const header = el("div", "ifc-models-header");
+        header.appendChild(el("div", "ifc-models-title", "Search Elements (Ctrl+K)"));
+        const closeBtn = el("button", "ifc-inspector-close", "×");
+        closeBtn.addEventListener("click", () => this.openSearchPanel(false));
+        header.appendChild(closeBtn);
+        panel.appendChild(header);
+
+        const row = el("div", "ifc-qa-filter-row");
+        this.searchInputEl.type = "text";
+        this.searchInputEl.placeholder = "Search Name, GlobalId, Tag, IfcType, #ID...";
+        this.searchInputEl.addEventListener("input", () => this.renderSearchResults());
+        row.appendChild(this.searchInputEl);
+        panel.appendChild(row);
+
+        this.searchResultsEl.appendChild(
+            el("div", "ifc-models-empty", "Type to search across all loaded IFC models.")
+        );
+        panel.appendChild(this.searchResultsEl);
+        return panel;
+    }
+
+    private renderSearchResults(): void {
+        this.searchResultsEl.replaceChildren();
+        const q = this.searchInputEl.value.trim();
+        if (!q) {
+            this.searchResultsEl.appendChild(
+                el("div", "ifc-models-empty", "Type to search across all loaded IFC models.")
+            );
+            return;
+        }
+        const matches = this.scene.searchElements(q, 150);
+        if (matches.length === 0) {
+            this.searchResultsEl.appendChild(el("div", "ifc-models-empty", "No matching elements found."));
+            return;
+        }
+        for (const m of matches) {
+            const card = el("div", "ifc-qa-issue-card");
+            card.title = "Click to select & zoom to this element";
+            card.addEventListener("click", () => {
+                this.scene.selectAndZoomElement(m.modelId, m.expressId);
+            });
+            const top = el("div", "ifc-qa-issue-top");
+            top.appendChild(el("span", "ifc-qa-badge-info", m.ifcType));
+            top.appendChild(el("span", "ifc-qa-issue-elem", m.name));
+            card.appendChild(top);
+            const metaParts = [m.modelName, `#${m.expressId}`];
+            if (m.globalId) metaParts.push(m.globalId);
+            if (m.storey) metaParts.push(m.storey);
+            card.appendChild(el("div", "ifc-qa-issue-meta", metaParts.join("  •  ")));
+            this.searchResultsEl.appendChild(card);
+        }
+    }
+
+    private buildViewsPanel(): HTMLDivElement {
+        const panel = el("div", "ifc-qa-panel ifc-hidden");
+        const header = el("div", "ifc-models-header");
+        header.appendChild(el("div", "ifc-models-title", "Camera Views & BCF Viewpoints"));
+        const closeBtn = el("button", "ifc-inspector-close", "×");
+        closeBtn.addEventListener("click", () => this.openViewsPanel(false));
+        header.appendChild(closeBtn);
+        panel.appendChild(header);
+
+        // Save current camera bookmark
+        const saveRow = el("div", "ifc-qa-filter-row");
+        this.viewNameInputEl.type = "text";
+        this.viewNameInputEl.placeholder = "View name (e.g. Pier 3 South)...";
+        const saveBtn = el("button", "ifc-btn ifc-btn-primary", "+ Save");
+        saveBtn.addEventListener("click", () => {
+            const label = this.viewNameInputEl.value.trim() || `View ${this.savedViews.length + 1}`;
+            this.savedViews.push({
+                id: `v_${Date.now()}_${this.savedViews.length}`,
+                name: label,
+                state: this.scene.getCameraState()
+            });
+            this.viewNameInputEl.value = "";
+            this.renderSavedViews();
+        });
+        saveRow.appendChild(this.viewNameInputEl);
+        saveRow.appendChild(saveBtn);
+        panel.appendChild(saveRow);
+
+        const viewsSec = el("div", "ifc-qa-codes");
+        viewsSec.appendChild(el("div", "ifc-qa-section-label", "Saved Camera Bookmarks"));
+        viewsSec.appendChild(this.viewsListEl);
+        panel.appendChild(viewsSec);
+
+        // BCF / BCFZIP import section
+        const bcfActions = el("div", "ifc-models-actions");
+        const loadBcfBtn = el("button", "ifc-btn ifc-btn-nexus", "Load .bcf / .bcfzip");
+        loadBcfBtn.title = "Import BIMcollab / BCF issue viewpoints and show 3D pins";
+        loadBcfBtn.addEventListener("click", () => this.bcfInputEl.click());
+        const clearPinsBtn = el("button", "ifc-btn", "Clear Pins");
+        clearPinsBtn.addEventListener("click", () => {
+            this.bcfTopics = [];
+            this.activeBcfGuid = null;
+            this.scene.clearBcfPins();
+            this.renderBcfTopics();
+        });
+        bcfActions.appendChild(loadBcfBtn);
+        bcfActions.appendChild(clearPinsBtn);
+        panel.appendChild(bcfActions);
+
+        const bcfWrap = el("div", "ifc-qa-issues");
+        bcfWrap.appendChild(el("div", "ifc-qa-section-label", "BCF Viewpoints"));
+        bcfWrap.appendChild(this.bcfListEl);
+        panel.appendChild(bcfWrap);
+
+        this.renderSavedViews();
+        this.renderBcfTopics();
+        return panel;
+    }
+
+    private renderSavedViews(): void {
+        this.viewsListEl.replaceChildren();
+        if (this.savedViews.length === 0) {
+            this.viewsListEl.appendChild(el("div", "ifc-models-empty", "No saved views yet."));
+            return;
+        }
+        for (const v of this.savedViews) {
+            const row = el("div", "ifc-view-row");
+            const goBtn = el("button", "ifc-qa-model-row");
+            goBtn.appendChild(el("span", "ifc-qa-model-name", v.name));
+            goBtn.appendChild(el("span", "ifc-qa-model-stat", "Go"));
+            goBtn.addEventListener("click", () => this.scene.setCameraState(v.state, true));
+
+            const delBtn = el("button", "ifc-mini-btn ifc-mini-danger", "×");
+            delBtn.style.flex = "0 0 24px";
+            delBtn.addEventListener("click", () => {
+                this.savedViews = this.savedViews.filter((item) => item.id !== v.id);
+                this.renderSavedViews();
+            });
+            row.appendChild(goBtn);
+            row.appendChild(delBtn);
+            this.viewsListEl.appendChild(row);
+        }
+    }
+
+    private async handleBcfFile(file: File): Promise<void> {
+        try {
+            const buf = await file.arrayBuffer();
+            const topics = await parseBcfArchive(new Uint8Array(buf), this.sharedRtcOffset);
+            this.bcfTopics = topics;
+            this.activeBcfGuid = null;
+            this.syncBcfPins();
+            this.renderBcfTopics();
+            this.openViewsPanel(true);
+            this.showToast(`Loaded ${topics.length} BCF viewpoint${topics.length === 1 ? "" : "s"} from ${file.name}`);
+        } catch (err) {
+            this.showToast(`Failed to parse BCF archive: ${String(err)}`, true);
+        }
+    }
+
+    private syncBcfPins(): void {
+        const pins = this.bcfTopics
+            .filter((t) => Boolean(t.pinPos))
+            .map((t) => ({
+                id: t.guid,
+                pos: t.pinPos!,
+                active: t.guid === this.activeBcfGuid
+            }));
+        this.scene.setBcfPins(pins);
+    }
+
+    private renderBcfTopics(): void {
+        this.bcfListEl.replaceChildren();
+        if (this.bcfTopics.length === 0) {
+            this.bcfListEl.appendChild(
+                el("div", "ifc-models-empty", "Load a .bcf or .bcfzip file to jump to BIMcollab viewpoints.")
+            );
+            return;
+        }
+        for (const t of this.bcfTopics) {
+            const card = el(
+                "div",
+                `ifc-qa-issue-card ${this.activeBcfGuid === t.guid ? "ifc-qa-model-selected" : ""}`
+            );
+            card.addEventListener("click", () => {
+                this.activeBcfGuid = t.guid;
+                this.syncBcfPins();
+                this.renderBcfTopics();
+                if (t.camera) {
+                    this.scene.setCameraState(t.camera, true);
+                }
+            });
+            const top = el("div", "ifc-qa-issue-top");
+            if (t.status) {
+                top.appendChild(el("span", "ifc-qa-badge-info", t.status));
+            }
+            top.appendChild(el("span", "ifc-qa-issue-elem", t.title));
+            card.appendChild(top);
+            if (t.description) {
+                card.appendChild(el("div", "ifc-qa-issue-msg", t.description.slice(0, 120)));
+            }
+            const metaParts = [t.camera ? "3D Viewpoint" : "No Camera"];
+            if (t.priority) metaParts.push(t.priority);
+            if (t.assignedTo) metaParts.push(t.assignedTo);
+            card.appendChild(el("div", "ifc-qa-issue-meta", metaParts.join("  •  ")));
+            this.bcfListEl.appendChild(card);
+        }
     }
 
     private buildQaPanel(): HTMLDivElement {
@@ -2044,23 +2447,70 @@ export class Visual implements IVisual {
 
     private buildSectionSlider(): HTMLDivElement {
         const wrap = el("div", "ifc-section-bar ifc-hidden");
-        const label = el("span", "ifc-section-label", "Cut Height");
-        const slider = el("input", "ifc-section-slider");
-        slider.type = "range";
-        slider.min = "5";
-        slider.max = "100";
-        slider.value = "100";
-        const pctLabel = el("span", "ifc-section-pct", "100%");
+        const axes: Array<{ axis: SectionAxis; label: string; defaultOn: boolean }> = [
+            { axis: "x", label: "X", defaultOn: false },
+            { axis: "y", label: "Y", defaultOn: true },
+            { axis: "z", label: "Z", defaultOn: false }
+        ];
 
-        slider.addEventListener("input", () => {
-            const val = Number(slider.value);
-            pctLabel.textContent = `${val}%`;
-            this.scene.setSectionCut(true, val / 100);
+        const controls: Array<{ cb: HTMLInputElement; slider: HTMLInputElement; pct: HTMLSpanElement; flipBtn: HTMLButtonElement; defaultOn: boolean }> = [];
+
+        for (const cfg of axes) {
+            const row = el("div", "ifc-section-row");
+            const cb = el("input");
+            cb.type = "checkbox";
+            cb.checked = cfg.defaultOn;
+            const lbl = el("span", "ifc-section-label", cfg.label);
+
+            const slider = el("input", "ifc-section-slider");
+            slider.type = "range";
+            slider.min = "5";
+            slider.max = "100";
+            slider.value = "100";
+
+            const pct = el("span", "ifc-section-pct", "100%");
+            let flipped = false;
+            const flipBtn = el("button", "ifc-mini-btn", "Flip");
+            flipBtn.style.flex = "0 0 auto";
+
+            const sync = (): void => {
+                const val = Number(slider.value);
+                pct.textContent = `${val}%`;
+                this.scene.setSectionCut(true, cfg.axis, val / 100, flipped, cb.checked);
+            };
+
+            cb.addEventListener("change", sync);
+            slider.addEventListener("input", () => {
+                if (!cb.checked) cb.checked = true;
+                sync();
+            });
+            flipBtn.addEventListener("click", () => {
+                flipped = !flipped;
+                flipBtn.classList.toggle("ifc-mini-active", flipped);
+                if (!cb.checked) cb.checked = true;
+                sync();
+            });
+
+            row.appendChild(cb);
+            row.appendChild(lbl);
+            row.appendChild(slider);
+            row.appendChild(pct);
+            row.appendChild(flipBtn);
+            wrap.appendChild(row);
+            controls.push({ cb, slider, pct, flipBtn, defaultOn: cfg.defaultOn });
+        }
+
+        const resetBtn = el("button", "ifc-mini-btn", "Reset Section Box");
+        resetBtn.addEventListener("click", () => {
+            for (const c of controls) {
+                c.cb.checked = c.defaultOn;
+                c.slider.value = "100";
+                c.pct.textContent = "100%";
+                c.flipBtn.classList.remove("ifc-mini-active");
+            }
+            this.scene.resetSectionBox();
         });
-
-        wrap.appendChild(label);
-        wrap.appendChild(slider);
-        wrap.appendChild(pctLabel);
+        wrap.appendChild(resetBtn);
         return wrap;
     }
 
