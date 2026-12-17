@@ -49,6 +49,7 @@ export interface SelectedElementInfo {
     ifcType: string;
     meta?: ElementMetadata;
     pbi?: PbiElementBinding;
+    multiSelect?: boolean;
 }
 
 interface ElementSlice {
@@ -1424,7 +1425,8 @@ export class IfcScene {
             expressId: hit.slice.expressId,
             ifcType: hit.slice.ifcType,
             meta: hit.entry.metadata.byExpressId.get(hit.slice.expressId),
-            pbi: this.pbiByElemKey.get(hit.key)
+            pbi: this.pbiByElemKey.get(hit.key),
+            multiSelect: ev.ctrlKey || ev.metaKey
         });
     };
 
@@ -1443,7 +1445,8 @@ export class IfcScene {
             expressId: hit.slice.expressId,
             ifcType: hit.slice.ifcType,
             meta: hit.entry.metadata.byExpressId.get(hit.slice.expressId),
-            pbi: this.pbiByElemKey.get(hit.key)
+            pbi: this.pbiByElemKey.get(hit.key),
+            multiSelect: ev.ctrlKey || ev.metaKey
         });
 
         const box = this.getSelectedBounds();

@@ -147,6 +147,7 @@
     "supportsLandingPage": true,
     "supportsEmptyDataView": true,
     "supportsHighlight": false,
+    "supportsMultiVisualSelection": true,
     "privileges": [
         {
             "name": "WebAccess",

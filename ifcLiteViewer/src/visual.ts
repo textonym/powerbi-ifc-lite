@@ -20,7 +20,7 @@ import DataView = powerbi.DataView;
 
 import { VisualFormattingSettingsModel } from "./settings";
 import { parseIfcGeometry } from "./ifcEngine";
-import { extractElementPropertiesOnDemand, extractStepMetadata } from "./stepMetadata";
+import { extractElementPropertiesOnDemand, extractStepMetadata, uuidToIfcGuid } from "./stepMetadata";
 import { ColorMode, IfcScene, PbiElementBinding, SelectedElementInfo } from "./ifcScene";
 import { buildDemoIfcBytes } from "./demoIfc";
 import { unwrapIfcBytes } from "./ifczip";
@@ -200,6 +200,7 @@ export class Visual implements IVisual {
     private loadQueue: string[] = [];
     private isProcessingQueue = false;
     private currentBindings: PbiElementBinding[] = [];
+    private selectionIdByGuid = new Map<string, ISelectionId>();
     private lastDataView: DataView | undefined;
     private activePqProjects: string[] = [];
     private hasAutoOpenedPqDialog = false;
@@ -967,6 +968,19 @@ export class Visual implements IVisual {
                 .withCategory(idCol, i)
                 .createSelectionId();
 
+            // Cache SelectionId by both raw key and normalized 22-char IFC GlobalId
+            // so 3D -> Table cross-filtering keeps working even after another visual filters DataView
+            const tokens = key.split(/[,;|\s]+/).filter((t) => t.length > 0);
+            for (const tok of tokens) {
+                this.selectionIdByGuid.set(tok, selectionId);
+                if (tok.length === 36 || tok.length === 32) {
+                    const ifcGuid = uuidToIfcGuid(tok);
+                    if (ifcGuid) {
+                        this.selectionIdByGuid.set(ifcGuid, selectionId);
+                    }
+                }
+            }
+
             bindings.push({
                 key,
                 category: categoryName,
@@ -1145,11 +1159,25 @@ export class Visual implements IVisual {
             return;
         }
 
-        if (info.pbi?.selectionId) {
-            void this.selectionManager.select(info.pbi.selectionId as ISelectionId, false);
+        // Resolve Power BI SelectionId from active binding OR cached full-table GUID map
+        let selId = info.pbi?.selectionId as ISelectionId | undefined;
+        if (!selId && info.meta?.globalId) {
+            selId = this.selectionIdByGuid.get(info.meta.globalId);
+        }
+        if (!selId) {
+            selId =
+                this.selectionIdByGuid.get(String(info.expressId)) ??
+                this.selectionIdByGuid.get(`#${info.expressId}`);
         }
 
-        this.renderInspector(info);
+        if (selId) {
+            void this.selectionManager.select(selId, Boolean(info.multiSelect));
+        } else if (this.selectionIdByGuid.size > 0) {
+            // Clicked element is not in the Power BI table -> clear stale table filter
+            void this.selectionManager.clear();
+        }
+
+        this.renderInspector(info, Boolean(selId));
     }
 
     // ------------------------------------------------------------------
@@ -2238,7 +2266,7 @@ export class Visual implements IVisual {
         this.storeyPanelEl.appendChild(body);
     }
 
-    private renderInspector(info: SelectedElementInfo): void {
+    private renderInspector(info: SelectedElementInfo, hasPbiSelection = false): void {
         this.inspectorEl.replaceChildren();
 
         const header = el("div", "ifc-inspector-header");
@@ -2316,6 +2344,8 @@ export class Visual implements IVisual {
             rows.push(["PBI Key", info.pbi.key]);
             if (info.pbi.category) rows.push(["PBI Category", info.pbi.category]);
             if (info.pbi.measure !== undefined) rows.push(["PBI Measure", info.pbi.measure.toLocaleString()]);
+        } else if (this.selectionIdByGuid.size > 0) {
+            rows.push(["PBI Link", hasPbiSelection ? "Linked (Cross-filtered)" : "Not in PBI table"]);
         }
 
         const table = el("div", "ifc-inspector-rows");
