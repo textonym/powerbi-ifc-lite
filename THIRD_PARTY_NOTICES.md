@@ -30,4 +30,5 @@ The Power BI custom visual (`ifcLiteViewer`) embeds the compiled geometry-core W
 
 * **BIMcollab Nexus Documents API v1** (KUBUS BV): Documentation and public OpenAPI specification at https://helpcenter.bimcollab.com/en/articles/870999-getting-started-with-the-documents-api.  
   *Disclaimer:* `BIMcollabDocuments.mez` is an independent, community-built Power Query custom connector for the public BIMcollab Documents API v1 and is **not** officially affiliated with, endorsed by, or maintained by KUBUS BV / BIMcollab.
-* **buildingSMART International (IFC Standard):** Industry Foundation Classes (IFC2x3, IFC4, IFC4x3) openBIM data schema.
+* **buildingSMART International (IFC & bSDD Standards):** Industry Foundation Classes (IFC2x3, IFC4, IFC4x3) openBIM data schema and buildingSMART Data Dictionary (bSDD) JSON specification.
+* **SOM-Toolkit / SOMcreator** (Christoph Mellüh, https://github.com/c-mellueh/SOM-Toolkit): Inspiration and schema compatibility for `.SOMjson` model quality validation and `modelcheck` issue code conventions (`1–13`).

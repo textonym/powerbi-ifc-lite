@@ -146,7 +146,7 @@
     ],
     "supportsLandingPage": true,
     "supportsEmptyDataView": true,
-    "supportsHighlight": true,
+    "supportsHighlight": false,
     "privileges": [
         {
             "name": "WebAccess",

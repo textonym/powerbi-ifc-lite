@@ -15,9 +15,9 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { ParsedMesh } from "./ifcEngine";
-import { ElementMetadata, ModelMetadata } from "./stepMetadata";
+import { ElementMetadata, ModelMetadata, uuidToIfcGuid } from "./stepMetadata";
 
-export type ColorMode = "ifc" | "type" | "model" | "pbi";
+export type ColorMode = "ifc" | "type" | "model" | "pbi" | "qa";
 
 export interface PbiElementBinding {
     key: string;
@@ -164,10 +164,12 @@ export class IfcScene {
     private hiddenStoreys = new Set<string>();
     private hiddenElementKeys = new Set<string>();
     private isolatedElementKey: string | null = null;
+    private focusPbiOnly = false;
     private modelColorSeq = 0;
 
     private totalBounds = new THREE.Box3();
     private pbiByElemKey = new Map<string, PbiElementBinding>();
+    private qaStatusByElemKey = new Map<string, "pass" | "fail" | "warning">();
     private hasPbiFilter = false;
     private pbiMeasureRange: [number, number] = [0, 1];
 
@@ -265,6 +267,7 @@ export class IfcScene {
 
         this.renderer.domElement.addEventListener("pointerdown", this.handlePointerDown);
         this.renderer.domElement.addEventListener("pointerup", this.handlePointerUp);
+        this.renderer.domElement.addEventListener("dblclick", this.handleDoubleClick);
 
         this.startLoop();
     }
@@ -571,6 +574,63 @@ export class IfcScene {
         return this.models.size;
     }
 
+    public getModelQaSnapshot(
+        modelId: string
+    ): { metadata: ModelMetadata; expressIds: number[] } | null {
+        const entry = this.models.get(modelId);
+        if (!entry) return null;
+        return {
+            metadata: entry.metadata,
+            expressIds: Array.from(entry.slicesByExpressId.keys())
+        };
+    }
+
+    public setQaStatuses(statuses: Map<string, "pass" | "fail" | "warning"> | null): void {
+        this.qaStatusByElemKey.clear();
+        if (statuses) {
+            for (const [k, v] of statuses.entries()) {
+                this.qaStatusByElemKey.set(k, v);
+            }
+        }
+        this.applyVisibilityAndStyles();
+    }
+
+    public selectAndZoomElement(modelId: string, expressId: number): boolean {
+        const entry = this.models.get(modelId);
+        if (!entry) return false;
+        const slices = entry.slicesByExpressId.get(expressId);
+        if (!slices || slices.length === 0) return false;
+
+        if (!entry.visible) {
+            entry.visible = true;
+            entry.group.visible = true;
+        }
+
+        const key = elemKey(modelId, expressId);
+        this.selectedKey = key;
+        this.hiddenElementKeys.delete(key);
+        if (this.isolatedElementKey && this.isolatedElementKey !== key) {
+            this.isolatedElementKey = null;
+        }
+        this.applyVisibilityAndStyles();
+
+        const box = this.getSelectedBounds();
+        if (box) {
+            this.fitToBox(box, "current", 1.6, true);
+        }
+
+        const firstSlice = slices[0];
+        this.onSelectCallback?.({
+            modelId,
+            modelName: entry.name,
+            expressId,
+            ifcType: firstSlice.ifcType,
+            meta: entry.metadata.byExpressId.get(expressId),
+            pbi: this.pbiByElemKey.get(key)
+        });
+        return true;
+    }
+
     public applyPowerBiBindings(bindings: PbiElementBinding[]): number {
         this.pbiByElemKey.clear();
         this.hasPbiFilter = bindings.length > 0;
@@ -593,16 +653,22 @@ export class IfcScene {
             if (!rawKey) continue;
 
             const tokens = rawKey.split(/[,;|\s]+/).filter((t) => t.length > 0);
-            for (const key of tokens) {
+            for (const rawToken of tokens) {
+                const key = rawToken.trim();
+                const convertedGuid = key.length === 36 || key.length === 32 ? uuidToIfcGuid(key) : null;
                 let matched = false;
                 for (const entry of this.models.values()) {
-                    const byGuid = entry.metadata.byGlobalId.get(key);
+                    // 1. Direct 22-char IFC GlobalId or converted 36-char UUID match
+                    const byGuid =
+                        entry.metadata.byGlobalId.get(key) ??
+                        (convertedGuid ? entry.metadata.byGlobalId.get(convertedGuid) : undefined);
                     if (byGuid !== undefined) {
                         this.pbiByElemKey.set(elemKey(entry.id, byGuid), b);
                         matched = true;
                         continue;
                     }
 
+                    // 2. ExpressId match ("123" or "#123")
                     const numMatch = key.match(/^#?(\d+)$/);
                     if (numMatch) {
                         const eid = parseInt(numMatch[1], 10);
@@ -616,6 +682,7 @@ export class IfcScene {
 
                 if (matched) continue;
 
+                // 3. IFC Type match across all models
                 const lowerKey = key.toLowerCase();
                 for (const entry of this.models.values()) {
                     for (const slice of entry.slices) {
@@ -693,11 +760,16 @@ export class IfcScene {
     public resetElementVisibility(): void {
         this.hiddenElementKeys.clear();
         this.isolatedElementKey = null;
+        this.focusPbiOnly = false;
         this.applyVisibilityAndStyles();
     }
 
+    public isFocusActive(): boolean {
+        return this.isolatedElementKey !== null || this.focusPbiOnly;
+    }
+
     public getHiddenElementCount(): number {
-        return this.hiddenElementKeys.size + (this.isolatedElementKey ? 1 : 0);
+        return this.hiddenElementKeys.size + (this.isolatedElementKey ? 1 : 0) + (this.focusPbiOnly ? 1 : 0);
     }
 
     public setColorMode(mode: ColorMode): void {
@@ -737,27 +809,108 @@ export class IfcScene {
     }
 
     public fitToMatchedPbi(): boolean {
-        if (this.pbiByElemKey.size === 0) return false;
-        const box = new THREE.Box3();
-        let count = 0;
-
-        for (const entry of this.models.values()) {
-            if (!entry.visible) continue;
-            for (const slice of entry.slices) {
-                if (this.hiddenClasses.has(slice.ifcType) || this.hiddenStoreys.has(slice.storey)) {
-                    continue;
-                }
-                const key = elemKey(entry.id, slice.expressId);
-                if (this.pbiByElemKey.has(key) && !slice.bounds.isEmpty()) {
-                    box.union(slice.bounds);
-                    count++;
-                }
-            }
-        }
-
-        if (count === 0 || box.isEmpty()) return false;
+        const box = this.getMatchedPbiBounds();
+        if (!box) return false;
         this.fitToBox(box, "iso", 1.85, true);
         return true;
+    }
+
+    /**
+     * Smoothly re-centers the orbit pivot on the currently selected 3D element,
+     * matched Power BI elements, or full model while preserving current zoom & angle.
+     */
+    public centerOnTarget(): boolean {
+        const box = this.getActiveTargetBox();
+        if (!box) return false;
+
+        const newTarget = new THREE.Vector3();
+        box.getCenter(newTarget);
+        const delta = newTarget.clone().sub(this.controls.target);
+        const endPos = this.camera.position.clone().add(delta);
+
+        this.cameraAnim = {
+            startPos: this.camera.position.clone(),
+            endPos,
+            startTarget: this.controls.target.clone(),
+            endTarget: newTarget,
+            startTime: performance.now(),
+            durationMs: 300
+        };
+        this.requestRender();
+        return true;
+    }
+
+    /**
+     * Smoothly zooms tightly onto the currently selected 3D element, matched Power BI
+     * elements, or all visible models, preserving the current viewing direction.
+     */
+    public zoomToTarget(): boolean {
+        const selectedBox = this.getSelectedBounds();
+        if (selectedBox) {
+            this.fitToBox(selectedBox, "current", 1.55, true);
+            return true;
+        }
+        const pbiBox = this.getMatchedPbiBounds();
+        if (pbiBox) {
+            this.fitToBox(pbiBox, "current", 1.75, true);
+            return true;
+        }
+        if (!this.totalBounds.isEmpty()) {
+            this.fitToBox(this.totalBounds, "iso", 1.45, true);
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Toggles Focus mode: isolates the selected 3D element (or matched PBI elements)
+     * and smoothly zooms tightly onto it. Calling again restores full context.
+     * Returns true if focus mode is now active, false if exited.
+     */
+    public toggleFocusOnTarget(): boolean {
+        if (this.selectedKey) {
+            if (this.isolatedElementKey === this.selectedKey) {
+                this.isolatedElementKey = null;
+                this.focusPbiOnly = false;
+                this.applyVisibilityAndStyles();
+                return false;
+            }
+            this.focusPbiOnly = false;
+            this.isolatedElementKey = this.selectedKey;
+            this.applyVisibilityAndStyles();
+            const box = this.getSelectedBounds();
+            if (box) {
+                this.fitToBox(box, "current", 1.55, true);
+            }
+            return true;
+        }
+
+        if (this.pbiByElemKey.size > 0) {
+            if (this.focusPbiOnly) {
+                this.focusPbiOnly = false;
+                this.applyVisibilityAndStyles();
+                return false;
+            }
+            this.isolatedElementKey = null;
+            this.focusPbiOnly = true;
+            this.applyVisibilityAndStyles();
+            const box = this.getMatchedPbiBounds();
+            if (box) {
+                this.fitToBox(box, "current", 1.75, true);
+            }
+            return true;
+        }
+
+        // If already focused on something that was deselected, exit focus
+        if (this.isolatedElementKey || this.focusPbiOnly) {
+            this.isolatedElementKey = null;
+            this.focusPbiOnly = false;
+            this.applyVisibilityAndStyles();
+            return false;
+        }
+
+        this.fitToModel("iso");
+        return false;
     }
 
     public getTotalElementCount(): number {
@@ -769,6 +922,16 @@ export class IfcScene {
     }
 
     public getPbiLegendInfo(): PbiLegendInfo {
+        if (this.colorMode === "qa" && this.qaStatusByElemKey.size > 0) {
+            return {
+                mode: "category",
+                categories: [
+                    { name: "QA Failed (Error)", colorHex: "#ef4444" },
+                    { name: "QA Warning", colorHex: "#f59e0b" },
+                    { name: "QA Passed", colorHex: "#22c55e" }
+                ]
+            };
+        }
         if (this.colorMode !== "pbi" || this.pbiByElemKey.size === 0) {
             return { mode: "none" };
         }
@@ -829,6 +992,7 @@ export class IfcScene {
         }
         this.renderer.domElement.removeEventListener("pointerdown", this.handlePointerDown);
         this.renderer.domElement.removeEventListener("pointerup", this.handlePointerUp);
+        this.renderer.domElement.removeEventListener("dblclick", this.handleDoubleClick);
         this.clearAllModels();
         if (this.gridHelper) {
             this.scene.remove(this.gridHelper);
@@ -849,9 +1013,60 @@ export class IfcScene {
         this.needsRender = true;
     }
 
+    private getSelectedBounds(): THREE.Box3 | null {
+        if (!this.selectedKey) return null;
+        const sep = this.selectedKey.indexOf(":");
+        if (sep <= 0) return null;
+        const modelId = this.selectedKey.slice(0, sep);
+        const expressId = Number(this.selectedKey.slice(sep + 1));
+        const entry = this.models.get(modelId);
+        if (!entry || !entry.visible) return null;
+
+        const slices = entry.slicesByExpressId.get(expressId);
+        if (!slices || slices.length === 0) return null;
+
+        const box = new THREE.Box3();
+        for (const s of slices) {
+            if (!s.bounds.isEmpty()) {
+                box.union(s.bounds);
+            }
+        }
+        return box.isEmpty() ? null : box;
+    }
+
+    private getMatchedPbiBounds(): THREE.Box3 | null {
+        if (this.pbiByElemKey.size === 0) return null;
+        const box = new THREE.Box3();
+        let count = 0;
+
+        for (const entry of this.models.values()) {
+            if (!entry.visible) continue;
+            for (const slice of entry.slices) {
+                if (this.hiddenClasses.has(slice.ifcType) || this.hiddenStoreys.has(slice.storey)) {
+                    continue;
+                }
+                const key = elemKey(entry.id, slice.expressId);
+                if (this.pbiByElemKey.has(key) && !slice.bounds.isEmpty()) {
+                    box.union(slice.bounds);
+                    count++;
+                }
+            }
+        }
+
+        return count > 0 && !box.isEmpty() ? box : null;
+    }
+
+    private getActiveTargetBox(): THREE.Box3 | null {
+        return (
+            this.getSelectedBounds() ??
+            this.getMatchedPbiBounds() ??
+            (!this.totalBounds.isEmpty() ? this.totalBounds : null)
+        );
+    }
+
     private fitToBox(
         box: THREE.Box3,
-        preset: "iso" | "top" | "front" = "iso",
+        preset: "iso" | "top" | "front" | "current" = "iso",
         padding = 1.45,
         animate = true
     ): void {
@@ -862,12 +1077,19 @@ export class IfcScene {
         box.getCenter(center);
         box.getSize(size);
 
-        const maxDim = Math.max(size.x, size.y, size.z, 1);
+        const maxDim = Math.max(size.x, size.y, size.z, 0.5);
         const fovRad = (this.camera.fov * Math.PI) / 180;
         const dist = (maxDim / (2 * Math.tan(fovRad / 2))) * padding;
 
         const endPos = new THREE.Vector3();
-        if (preset === "top") {
+        if (preset === "current") {
+            const viewDir = this.camera.position.clone().sub(this.controls.target);
+            if (viewDir.lengthSq() < 1e-6) {
+                viewDir.set(0.72, 0.58, 0.72);
+            }
+            viewDir.normalize();
+            endPos.copy(center).addScaledVector(viewDir, dist);
+        } else if (preset === "top") {
             endPos.set(center.x, center.y + dist * 1.2, center.z + 0.01);
         } else if (preset === "front") {
             endPos.set(center.x, center.y + maxDim * 0.15, center.z + dist * 1.15);
@@ -879,8 +1101,13 @@ export class IfcScene {
             );
         }
 
-        this.camera.near = Math.max(0.02, maxDim * 0.001);
-        this.camera.far = Math.max(2000, maxDim * 45);
+        const sceneSize = new THREE.Vector3();
+        const sceneSpan = !this.totalBounds.isEmpty()
+            ? (this.totalBounds.getSize(sceneSize), Math.max(sceneSize.x, sceneSize.y, sceneSize.z, maxDim))
+            : maxDim;
+
+        this.camera.near = Math.max(0.02, Math.min(maxDim * 0.002, 0.5));
+        this.camera.far = Math.max(2000, sceneSpan * 45);
         this.camera.updateProjectionMatrix();
 
         if (animate) {
@@ -998,7 +1225,8 @@ export class IfcScene {
                     !this.hiddenClasses.has(slice.ifcType) &&
                     !this.hiddenStoreys.has(slice.storey) &&
                     !this.hiddenElementKeys.has(key) &&
-                    (!this.isolatedElementKey || this.isolatedElementKey === key);
+                    (!this.isolatedElementKey || this.isolatedElementKey === key) &&
+                    (!this.focusPbiOnly || !hasMatchedPbi || this.pbiByElemKey.has(key));
 
                 if (!isVisible) {
                     sliceRoute[sIdx] = 0;
@@ -1007,8 +1235,13 @@ export class IfcScene {
 
                 const isSelected = key === this.selectedKey;
                 const pbiBinding = this.pbiByElemKey.get(key);
+                const isNarrowPbiHighlight =
+                    hasMatchedPbi &&
+                    Boolean(pbiBinding) &&
+                    this.pbiByElemKey.size <= 50 &&
+                    this.colorMode !== "pbi";
 
-                if (isSelected) {
+                if (isSelected || isNarrowPbiHighlight) {
                     tmpCol.copy(highlightCol);
                     sliceRoute[sIdx] = 1;
                     opaqueIdxCount += slice.indexCount;
@@ -1017,6 +1250,17 @@ export class IfcScene {
                         tmpCol.setHex(IFC_TYPE_PALETTE[slice.ifcType] ?? hashColor(slice.ifcType));
                     } else if (this.colorMode === "model") {
                         tmpCol.setHex(entry.modelColorHex);
+                    } else if (this.colorMode === "qa") {
+                        const qaStatus = this.qaStatusByElemKey.get(key);
+                        if (qaStatus === "fail") {
+                            tmpCol.setHex(0xef4444);
+                        } else if (qaStatus === "warning") {
+                            tmpCol.setHex(0xf59e0b);
+                        } else if (qaStatus === "pass") {
+                            tmpCol.setHex(0x22c55e);
+                        } else {
+                            tmpCol.setHex(0x64748b);
+                        }
                     } else if (this.colorMode === "pbi" && pbiBinding) {
                         if (typeof pbiBinding.measure === "number" && Number.isFinite(pbiBinding.measure)) {
                             heatmapColor((pbiBinding.measure - minM) / spanM, tmpCol);
@@ -1029,8 +1273,14 @@ export class IfcScene {
                         tmpCol.setRGB(slice.origColor[0], slice.origColor[1], slice.origColor[2]);
                     }
 
+                    const qaUncheckedGhost =
+                        this.colorMode === "qa" &&
+                        this.qaStatusByElemKey.size > 0 &&
+                        !this.qaStatusByElemKey.has(key);
+
                     const isGhosted =
                         (hasMatchedPbi && !pbiBinding) ||
+                        qaUncheckedGhost ||
                         this.xRayEnabled ||
                         slice.origColor[3] < 0.99;
 
@@ -1099,19 +1349,17 @@ export class IfcScene {
         this.requestRender();
     }
 
-    private handlePointerDown = (ev: PointerEvent): void => {
-        this.pointerDownPos = { x: ev.clientX, y: ev.clientY };
-    };
-
-    private handlePointerUp = (ev: PointerEvent): void => {
-        const dx = ev.clientX - this.pointerDownPos.x;
-        const dy = ev.clientY - this.pointerDownPos.y;
-        if (Math.hypot(dx, dy) > 5) return;
-
+    private raycastAtClientPoint(clientX: number, clientY: number): {
+        modelId: string;
+        entry: LoadedModelEntry;
+        slice: ElementSlice;
+        key: string;
+        point: THREE.Vector3;
+    } | null {
         const rect = this.renderer.domElement.getBoundingClientRect();
         const ndc = new THREE.Vector2(
-            ((ev.clientX - rect.left) / rect.width) * 2 - 1,
-            -((ev.clientY - rect.top) / rect.height) * 2 + 1
+            ((clientX - rect.left) / rect.width) * 2 - 1,
+            -((clientY - rect.top) / rect.height) * 2 + 1
         );
 
         this.raycaster.setFromCamera(ndc, this.camera);
@@ -1128,37 +1376,80 @@ export class IfcScene {
                 h.faceIndex !== undefined &&
                 (!this.sectionEnabled || this.clipPlane.distanceToPoint(h.point) >= 0)
         );
+        if (!validHit || validHit.faceIndex === undefined) return null;
 
-        if (!validHit || validHit.faceIndex === undefined) {
+        const hitMesh = validHit.object as THREE.Mesh;
+        const modelId = hitMesh.userData.modelId as string;
+        const isOpaque = Boolean(hitMesh.userData.isOpaqueBatch);
+        const entry = this.models.get(modelId);
+        if (!entry) return null;
+
+        const triMap = isOpaque ? entry.opaqueTriToSlice : entry.transparentTriToSlice;
+        const sIdx = triMap[validHit.faceIndex];
+        const slice = entry.slices[sIdx];
+        if (!slice) return null;
+
+        return {
+            modelId,
+            entry,
+            slice,
+            key: elemKey(modelId, slice.expressId),
+            point: validHit.point
+        };
+    }
+
+    private handlePointerDown = (ev: PointerEvent): void => {
+        this.pointerDownPos = { x: ev.clientX, y: ev.clientY };
+    };
+
+    private handlePointerUp = (ev: PointerEvent): void => {
+        const dx = ev.clientX - this.pointerDownPos.x;
+        const dy = ev.clientY - this.pointerDownPos.y;
+        if (Math.hypot(dx, dy) > 5) return;
+
+        const hit = this.raycastAtClientPoint(ev.clientX, ev.clientY);
+        if (!hit) {
             this.selectedKey = null;
             this.applyVisibilityAndStyles();
             this.onSelectCallback?.(null);
             return;
         }
 
-        const hitMesh = validHit.object as THREE.Mesh;
-        const modelId = hitMesh.userData.modelId as string;
-        const isOpaque = Boolean(hitMesh.userData.isOpaqueBatch);
-        const entry = this.models.get(modelId);
-        if (!entry) return;
-
-        const triMap = isOpaque ? entry.opaqueTriToSlice : entry.transparentTriToSlice;
-        const sIdx = triMap[validHit.faceIndex];
-        const slice = entry.slices[sIdx];
-        if (!slice) return;
-
-        const key = elemKey(modelId, slice.expressId);
-        this.selectedKey = key;
+        this.selectedKey = hit.key;
         this.applyVisibilityAndStyles();
 
         this.onSelectCallback?.({
-            modelId,
-            modelName: entry.name,
-            expressId: slice.expressId,
-            ifcType: slice.ifcType,
-            meta: entry.metadata.byExpressId.get(slice.expressId),
-            pbi: this.pbiByElemKey.get(key)
+            modelId: hit.modelId,
+            modelName: hit.entry.name,
+            expressId: hit.slice.expressId,
+            ifcType: hit.slice.ifcType,
+            meta: hit.entry.metadata.byExpressId.get(hit.slice.expressId),
+            pbi: this.pbiByElemKey.get(hit.key)
         });
+    };
+
+    private handleDoubleClick = (ev: MouseEvent): void => {
+        const hit = this.raycastAtClientPoint(ev.clientX, ev.clientY);
+        if (!hit) {
+            this.fitToModel("iso");
+            return;
+        }
+
+        this.selectedKey = hit.key;
+        this.applyVisibilityAndStyles();
+        this.onSelectCallback?.({
+            modelId: hit.modelId,
+            modelName: hit.entry.name,
+            expressId: hit.slice.expressId,
+            ifcType: hit.slice.ifcType,
+            meta: hit.entry.metadata.byExpressId.get(hit.slice.expressId),
+            pbi: this.pbiByElemKey.get(hit.key)
+        });
+
+        const box = this.getSelectedBounds();
+        if (box) {
+            this.fitToBox(box, "current", 1.55, true);
+        }
     };
 
     private startLoop(): void {

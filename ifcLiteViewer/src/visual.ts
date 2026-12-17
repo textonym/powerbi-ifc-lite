@@ -33,6 +33,17 @@ import {
     listBimcollabProjects,
     listProjectIfcDocuments
 } from "./bimcollabClient";
+import {
+    buildSampleQaJson,
+    exportQaReportToCsv,
+    exportQaReportToJson,
+    ModelQaInput,
+    NormalizedQaRuleSet,
+    parseQaRuleSetJson,
+    QaReport,
+    runQaValidation,
+    SOM_ISSUE_LABELS
+} from "./qaValidator";
 
 type ModelStatus = "queued" | "loading" | "loaded" | "unloaded" | "error";
 
@@ -125,6 +136,9 @@ export class Visual implements IVisual {
     private viewportEl: HTMLDivElement;
     private toolbarEl: HTMLDivElement;
     private modelsBtnEl: HTMLButtonElement;
+    private focusBtnEl: HTMLButtonElement;
+    private qaBtnEl: HTMLButtonElement;
+    private colorSelectEl: HTMLSelectElement;
     private dropOverlayEl: HTMLDivElement;
     private emptyStateEl: HTMLDivElement;
     private statsBadgeEl: HTMLDivElement;
@@ -132,11 +146,28 @@ export class Visual implements IVisual {
     private inspectorEl: HTMLDivElement;
     private classPanelEl: HTMLDivElement;
     private storeyPanelEl: HTMLDivElement;
+    private qaPanelEl: HTMLDivElement;
     private sectionSliderWrapEl: HTMLDivElement;
 
-    // Multi-file / folder inputs
+    // Multi-file / folder / QA JSON inputs
     private multiFileInputEl: HTMLInputElement;
     private folderInputEl: HTMLInputElement;
+    private qaJsonInputEl: HTMLInputElement;
+
+    // QA Panel DOM & state
+    private qaRuleBannerEl: HTMLDivElement;
+    private qaSummaryEl: HTMLDivElement;
+    private qaActionsRowEl: HTMLDivElement;
+    private qaColorBtnEl: HTMLButtonElement;
+    private qaModelsEl: HTMLDivElement;
+    private qaCodesEl: HTMLDivElement;
+    private qaSearchInputEl: HTMLInputElement;
+    private qaSeveritySelectEl: HTMLSelectElement;
+    private qaIssuesListEl: HTMLDivElement;
+    private qaRuleSet: NormalizedQaRuleSet | null = null;
+    private qaReport: QaReport | null = null;
+    private qaFilterModelId = "all";
+    private qaFilterCode = 0; // 0 = all codes
 
     // Load & Federation Manager Dialog (with Models + BIMcollab Nexus tabs)
     private modelsDialogEl: HTMLDivElement;
@@ -191,8 +222,9 @@ export class Visual implements IVisual {
         this.formattingSettings = new VisualFormattingSettingsModel();
         this.target = options.element;
 
-        // Root container
+        // Root container (focusable for viewport keyboard shortcuts)
         this.rootEl = el("div", "ifc-root");
+        this.rootEl.tabIndex = 0;
         this.viewportEl = el("div", "ifc-viewport");
         this.rootEl.appendChild(this.viewportEl);
 
@@ -228,13 +260,39 @@ export class Visual implements IVisual {
         });
         this.rootEl.appendChild(this.folderInputEl);
 
+        // Hidden QA rulebook JSON picker (.json / .SOMjson)
+        this.qaJsonInputEl = el("input", "ifc-hidden-input");
+        this.qaJsonInputEl.type = "file";
+        this.qaJsonInputEl.accept = ".json,.SOMjson,.somjson,.JSON";
+        this.qaJsonInputEl.addEventListener("change", () => {
+            const file = this.qaJsonInputEl.files?.[0];
+            if (file) {
+                void this.handleQaJsonFile(file);
+                this.qaJsonInputEl.value = "";
+            }
+        });
+        this.rootEl.appendChild(this.qaJsonInputEl);
+
         // Build UI layers
         this.modelsBtnEl = el("button", "ifc-btn", "Models (0)");
         this.syncPbiBtnEl = el("button", "ifc-btn ifc-btn-nexus", "Sync PBI");
+        this.focusBtnEl = el("button", "ifc-btn", "Focus");
+        this.qaBtnEl = el("button", "ifc-btn", "QA Check");
+        this.colorSelectEl = el("select", "ifc-select");
         this.toolbarEl = this.buildToolbar();
         this.sectionSliderWrapEl = this.buildSectionSlider();
         this.classPanelEl = el("div", "ifc-class-panel ifc-hidden");
         this.storeyPanelEl = el("div", "ifc-class-panel ifc-hidden");
+        this.qaRuleBannerEl = el("div", "ifc-qa-rule-banner", "Load a SOMtoolkit (.SOMjson), bSDD, or custom QA JSON rulebook to validate loaded IFCs.");
+        this.qaSummaryEl = el("div", "ifc-models-summary ifc-hidden");
+        this.qaActionsRowEl = el("div", "ifc-models-actions ifc-hidden");
+        this.qaColorBtnEl = el("button", "ifc-mini-btn", "3D Color: QA");
+        this.qaModelsEl = el("div", "ifc-qa-models ifc-hidden");
+        this.qaCodesEl = el("div", "ifc-qa-codes ifc-hidden");
+        this.qaSearchInputEl = el("input", "ifc-input");
+        this.qaSeveritySelectEl = el("select", "ifc-select");
+        this.qaIssuesListEl = el("div", "ifc-qa-issues");
+        this.qaPanelEl = this.buildQaPanel();
         this.inspectorEl = el("div", "ifc-inspector ifc-hidden");
         this.statsBadgeEl = el("div", "ifc-stats-badge ifc-hidden");
         this.legendEl = el("div", "ifc-legend ifc-hidden");
@@ -263,6 +321,7 @@ export class Visual implements IVisual {
         this.rootEl.appendChild(this.toolbarEl);
         this.rootEl.appendChild(this.sectionSliderWrapEl);
         this.rootEl.appendChild(this.modelsDialogEl);
+        this.rootEl.appendChild(this.qaPanelEl);
         this.rootEl.appendChild(this.classPanelEl);
         this.rootEl.appendChild(this.storeyPanelEl);
         this.rootEl.appendChild(this.inspectorEl);
@@ -278,6 +337,9 @@ export class Visual implements IVisual {
 
         // Drag-and-drop support for multiple .ifc/.ifczip files & folders
         this.wireDragAndDrop();
+
+        // Viewport navigation keyboard shortcuts (C, Z/F, Shift+F, R/Home, Esc)
+        this.rootEl.addEventListener("keydown", this.handleKeyDown);
     }
 
     public update(options: VisualUpdateOptions): void {
@@ -343,7 +405,45 @@ export class Visual implements IVisual {
     }
 
     public destroy(): void {
+        this.rootEl.removeEventListener("keydown", this.handleKeyDown);
         this.scene.dispose();
+    }
+
+    private handleKeyDown = (ev: KeyboardEvent): void => {
+        const tag = (ev.target as HTMLElement | null)?.tagName;
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+        if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+
+        const key = ev.key.toLowerCase();
+        if (key === "c") {
+            ev.preventDefault();
+            this.scene.centerOnTarget();
+        } else if (key === "z" || (key === "f" && !ev.shiftKey)) {
+            ev.preventDefault();
+            this.scene.zoomToTarget();
+        } else if (key === "f" && ev.shiftKey) {
+            ev.preventDefault();
+            this.toggleFocusMode();
+        } else if (key === "r" || key === "home") {
+            ev.preventDefault();
+            this.scene.fitToModel("iso");
+        } else if (key === "escape") {
+            ev.preventDefault();
+            this.scene.resetElementVisibility();
+            this.scene.clearSelection();
+            this.syncFocusButtonState();
+            this.inspectorEl.classList.add("ifc-hidden");
+            void this.selectionManager.clear();
+        }
+    };
+
+    private toggleFocusMode(): void {
+        this.scene.toggleFocusOnTarget();
+        this.syncFocusButtonState();
+    }
+
+    private syncFocusButtonState(): void {
+        this.focusBtnEl.classList.toggle("ifc-btn-active", this.scene.isFocusActive());
     }
 
     // ------------------------------------------------------------------
@@ -876,7 +976,8 @@ export class Visual implements IVisual {
             });
         }
 
-        return bindings;
+        const highlightedOnly = bindings.filter((b) => b.isHighlighted);
+        return highlightedOnly.length > 0 ? highlightedOnly : bindings;
     }
 
     /**
@@ -1082,9 +1183,23 @@ export class Visual implements IVisual {
         bar.appendChild(this.modelsBtnEl);
 
         const fitBtn = el("button", "ifc-btn", "Fit");
-        fitBtn.title = "Reset camera to fit all visible models";
+        fitBtn.title = "Reset camera to fit all visible models (R / Home)";
         fitBtn.addEventListener("click", () => this.scene.fitToModel("iso"));
         bar.appendChild(fitBtn);
+
+        const centerBtn = el("button", "ifc-btn", "Center");
+        centerBtn.title = "Re-center orbit pivot on selected or PBI-matched element without changing zoom (C)";
+        centerBtn.addEventListener("click", () => this.scene.centerOnTarget());
+        bar.appendChild(centerBtn);
+
+        const zoomToBtn = el("button", "ifc-btn", "Zoom To");
+        zoomToBtn.title = "Smoothly zoom onto selected 3D element or matched Power BI elements (Z / F)";
+        zoomToBtn.addEventListener("click", () => this.scene.zoomToTarget());
+        bar.appendChild(zoomToBtn);
+
+        this.focusBtnEl.title = "Isolate & zoom tightly onto selected or matched PBI element; click again to restore (Shift+F)";
+        this.focusBtnEl.addEventListener("click", () => this.toggleFocusMode());
+        bar.appendChild(this.focusBtnEl);
 
         const autoFocusBtn = el("button", "ifc-btn ifc-btn-active", "Auto-Focus");
         autoFocusBtn.title = "Automatically zoom to matched Power BI elements when filtering/selecting";
@@ -1130,13 +1245,14 @@ export class Visual implements IVisual {
         });
         bar.appendChild(wireBtn);
 
-        const colorSelect = el("select", "ifc-select");
+        const colorSelect = this.colorSelectEl;
         colorSelect.title = "Element coloring mode";
         const modes: Array<{ value: ColorMode; label: string }> = [
             { value: "ifc", label: "Color: IFC" },
             { value: "model", label: "Color: Model" },
             { value: "type", label: "Color: Type" },
-            { value: "pbi", label: "Color: PBI Data" }
+            { value: "pbi", label: "Color: PBI Data" },
+            { value: "qa", label: "Color: QA Status" }
         ];
         for (const m of modes) {
             const opt = el("option", undefined, m.label);
@@ -1146,6 +1262,7 @@ export class Visual implements IVisual {
         colorSelect.addEventListener("change", () => {
             this.colorMode = colorSelect.value as ColorMode;
             this.scene.setColorMode(this.colorMode);
+            this.qaColorBtnEl.classList.toggle("ifc-mini-active", this.colorMode === "qa");
             this.renderLegend();
         });
         bar.appendChild(colorSelect);
@@ -1168,6 +1285,13 @@ export class Visual implements IVisual {
             classesBtn.classList.toggle("ifc-btn-active", !this.classPanelEl.classList.contains("ifc-hidden"));
         });
         bar.appendChild(classesBtn);
+
+        this.qaBtnEl.title = "Run Model Quality Check (SOMtoolkit / bSDD / JSON) across loaded IFCs";
+        this.qaBtnEl.addEventListener("click", () => {
+            const willOpen = this.qaPanelEl.classList.contains("ifc-hidden");
+            this.openQaPanel(willOpen);
+        });
+        bar.appendChild(this.qaBtnEl);
 
         return bar;
     }
@@ -1306,6 +1430,384 @@ export class Visual implements IVisual {
         this.modelsBtnEl.classList.toggle("ifc-btn-active", open);
         if (open && tab) {
             this.switchDialogTab(tab);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Model Quality Assurance (SOMtoolkit / bSDD / Custom JSON) Panel
+    // ------------------------------------------------------------------
+
+    private openQaPanel(open: boolean): void {
+        if (open) {
+            this.classPanelEl.classList.add("ifc-hidden");
+            this.storeyPanelEl.classList.add("ifc-hidden");
+        }
+        this.qaPanelEl.classList.toggle("ifc-hidden", !open);
+        this.qaBtnEl.classList.toggle("ifc-btn-active", open);
+    }
+
+    private buildQaPanel(): HTMLDivElement {
+        const panel = el("div", "ifc-qa-panel ifc-hidden");
+
+        const header = el("div", "ifc-models-header");
+        header.appendChild(el("div", "ifc-models-title", "Model QA Check (SOM / bSDD / JSON)"));
+        const closeBtn = el("button", "ifc-inspector-close", "×");
+        closeBtn.title = "Close QA panel";
+        closeBtn.addEventListener("click", () => this.openQaPanel(false));
+        header.appendChild(closeBtn);
+        panel.appendChild(header);
+
+        // Top controls: Load JSON | Run Check | Sample JSON
+        const topControls = el("div", "ifc-models-actions");
+        const loadJsonBtn = el("button", "ifc-btn ifc-btn-primary", "Load JSON");
+        loadJsonBtn.title = "Load a SOMtoolkit (.SOMjson), bSDD JSON, or Custom QA JSON file";
+        loadJsonBtn.addEventListener("click", () => this.qaJsonInputEl.click());
+
+        const runBtn = el("button", "ifc-btn ifc-btn-nexus", "Run Check");
+        runBtn.title = "Run QA check across all currently loaded IFC models";
+        runBtn.addEventListener("click", () => this.executeQaCheck());
+
+        const sampleBtn = el("button", "ifc-btn", "Sample JSON");
+        sampleBtn.title = "Download a ready-to-edit sample QA rulebook JSON";
+        sampleBtn.addEventListener("click", () => {
+            this.downloadTextFile("sample_qa_rules.json", buildSampleQaJson(), "application/json");
+        });
+
+        topControls.appendChild(loadJsonBtn);
+        topControls.appendChild(runBtn);
+        topControls.appendChild(sampleBtn);
+        panel.appendChild(topControls);
+
+        panel.appendChild(this.qaRuleBannerEl);
+        panel.appendChild(this.qaSummaryEl);
+
+        // Action row (3D Color toggle + Export CSV/JSON)
+        this.qaColorBtnEl.title = "Color 3D elements by QA status (Red=Fail, Amber=Warn, Green=Pass)";
+        this.qaColorBtnEl.addEventListener("click", () => {
+            const nextMode: ColorMode = this.colorMode === "qa" ? "ifc" : "qa";
+            this.colorMode = nextMode;
+            this.colorSelectEl.value = nextMode;
+            this.scene.setColorMode(nextMode);
+            this.qaColorBtnEl.classList.toggle("ifc-mini-active", nextMode === "qa");
+            this.renderLegend();
+        });
+
+        const exportCsvBtn = el("button", "ifc-mini-btn", "Export CSV");
+        exportCsvBtn.title = "Download full QA error report as CSV (for Excel / Power BI)";
+        exportCsvBtn.addEventListener("click", () => {
+            if (!this.qaReport) return;
+            this.downloadTextFile("ifc_qa_report.csv", exportQaReportToCsv(this.qaReport), "text/csv;charset=utf-8");
+        });
+
+        const exportJsonBtn = el("button", "ifc-mini-btn", "Export JSON");
+        exportJsonBtn.title = "Download full QA error report as JSON";
+        exportJsonBtn.addEventListener("click", () => {
+            if (!this.qaReport) return;
+            this.downloadTextFile("ifc_qa_report.json", exportQaReportToJson(this.qaReport), "application/json");
+        });
+
+        this.qaActionsRowEl.appendChild(this.qaColorBtnEl);
+        this.qaActionsRowEl.appendChild(exportCsvBtn);
+        this.qaActionsRowEl.appendChild(exportJsonBtn);
+        panel.appendChild(this.qaActionsRowEl);
+
+        // Always-visible Per-File Results section (above error details)
+        panel.appendChild(this.qaModelsEl);
+
+        // Clickable SOM Error Code breakdown strip (Code 1..13)
+        panel.appendChild(this.qaCodesEl);
+
+        // Filter bar (search + severity)
+        const filterRow = el("div", "ifc-qa-filter-row");
+        this.qaSearchInputEl.type = "text";
+        this.qaSearchInputEl.placeholder = "Filter by element, GUID, Pset, code...";
+        this.qaSearchInputEl.addEventListener("input", () => this.renderQaIssuesList());
+
+        const sevOpts: Array<[string, string]> = [
+            ["all", "All"],
+            ["error", "Errors"],
+            ["warning", "Warnings"]
+        ];
+        for (const [val, lbl] of sevOpts) {
+            const opt = el("option", undefined, lbl);
+            opt.value = val;
+            this.qaSeveritySelectEl.appendChild(opt);
+        }
+        this.qaSeveritySelectEl.addEventListener("change", () => this.renderQaIssuesList());
+
+        filterRow.appendChild(this.qaSearchInputEl);
+        filterRow.appendChild(this.qaSeveritySelectEl);
+        panel.appendChild(filterRow);
+
+        panel.appendChild(this.qaIssuesListEl);
+        return panel;
+    }
+
+    private async handleQaJsonFile(file: File): Promise<void> {
+        try {
+            const text = await file.text();
+            this.qaRuleSet = parseQaRuleSetJson(text, file.name);
+            this.qaRuleBannerEl.textContent = `${this.qaRuleSet.name}  •  ${this.qaRuleSet.format}  •  ${this.qaRuleSet.rules.length} rule${this.qaRuleSet.rules.length === 1 ? "" : "s"}`;
+            this.qaRuleBannerEl.classList.remove("ifc-text-error");
+            this.openQaPanel(true);
+            this.executeQaCheck();
+        } catch (err) {
+            this.qaRuleBannerEl.textContent = `JSON Parse Error: ${String(err)}`;
+            this.qaRuleBannerEl.classList.add("ifc-text-error");
+        }
+    }
+
+    private executeQaCheck(): void {
+        if (!this.qaRuleSet) {
+            this.showToast("Load a SOMtoolkit / bSDD / QA JSON rule file first.", true);
+            this.qaJsonInputEl.click();
+            return;
+        }
+
+        const inputs: ModelQaInput[] = [];
+        for (const m of this.managedModels) {
+            if (m.status !== "loaded" || !m.unwrappedIfcBytes) continue;
+            const snap = this.scene.getModelQaSnapshot(m.id);
+            if (!snap) continue;
+            inputs.push({
+                modelId: m.id,
+                modelName: m.name,
+                ifcBytes: m.unwrappedIfcBytes,
+                metadata: snap.metadata,
+                expressIds: snap.expressIds
+            });
+        }
+
+        if (inputs.length === 0) {
+            this.qaRuleBannerEl.textContent = "No loaded IFC models to validate. Load one or more IFC files first.";
+            this.qaRuleBannerEl.classList.add("ifc-text-error");
+            return;
+        }
+
+        this.qaRuleBannerEl.classList.remove("ifc-text-error");
+        this.qaFilterModelId = "all";
+        this.qaFilterCode = 0;
+        this.qaReport = runQaValidation(this.qaRuleSet, inputs);
+        this.scene.setQaStatuses(this.qaReport.elementStatuses);
+
+        // Automatically switch to QA 3D color mode so failing elements stand out immediately
+        this.colorMode = "qa";
+        this.colorSelectEl.value = "qa";
+        this.scene.setColorMode("qa");
+        this.qaColorBtnEl.classList.add("ifc-mini-active");
+        this.renderLegend();
+
+        this.renderQaReport();
+    }
+
+    private renderQaReport(): void {
+        const report = this.qaReport;
+        if (!report) return;
+
+        this.qaRuleBannerEl.textContent =
+            `${report.ruleSetName} (${report.ruleFormat}, ${report.ruleCount} rules)  •  ${report.durationMs} ms`;
+
+        this.qaSummaryEl.replaceChildren();
+        const pills: Array<[string, string, string?]> = [
+            ["Pass Rate", `${report.passRate}%`, report.passRate >= 90 ? "ifc-qa-ok" : "ifc-qa-fail"],
+            ["Checked", `${report.passedElements.toLocaleString()} / ${report.checkedElements.toLocaleString()}`],
+            ["Errors", report.totalErrors.toLocaleString(), report.totalErrors > 0 ? "ifc-qa-fail" : "ifc-qa-ok"],
+            ["Warnings", report.totalWarnings.toLocaleString(), report.totalWarnings > 0 ? "ifc-qa-warn" : undefined]
+        ];
+        for (const [k, v, cls] of pills) {
+            const pill = el("div", "ifc-summary-pill");
+            pill.appendChild(el("span", "ifc-summary-key", k));
+            pill.appendChild(el("span", cls ? `ifc-summary-val ${cls}` : "ifc-summary-val", v));
+            this.qaSummaryEl.appendChild(pill);
+        }
+        this.qaSummaryEl.classList.remove("ifc-hidden");
+        this.qaActionsRowEl.classList.remove("ifc-hidden");
+
+        // Per-file breakdown (always visible above error details)
+        this.qaModelsEl.replaceChildren();
+        if (report.models.length > 0) {
+            this.qaModelsEl.appendChild(el("div", "ifc-qa-section-label", "Results per File (click to filter)"));
+            const allChip = el(
+                "button",
+                `ifc-qa-model-row ${this.qaFilterModelId === "all" ? "ifc-qa-model-selected" : ""}`
+            );
+            allChip.appendChild(el("span", "ifc-qa-model-name", `All Files (${report.models.length})`));
+            allChip.appendChild(
+                el(
+                    "span",
+                    `ifc-qa-model-stat ${report.totalErrors > 0 ? "ifc-qa-fail" : "ifc-qa-ok"}`,
+                    `${report.passRate}% • ${report.totalErrors.toLocaleString()} err`
+                )
+            );
+            allChip.addEventListener("click", () => {
+                this.qaFilterModelId = "all";
+                this.renderQaReport();
+            });
+            this.qaModelsEl.appendChild(allChip);
+
+            for (const ms of report.models) {
+                const row = el(
+                    "button",
+                    `ifc-qa-model-row ${this.qaFilterModelId === ms.modelId ? "ifc-qa-model-selected" : ""}`
+                );
+                const nameEl = el("span", "ifc-qa-model-name", ms.modelName);
+                nameEl.title = `${ms.modelName}: ${ms.passedElements}/${ms.checkedElements} passed, ${ms.failedElements} failed`;
+                const statCls = ms.errorCount > 0 ? "ifc-qa-fail" : ms.warningCount > 0 ? "ifc-qa-warn" : "ifc-qa-ok";
+                const statEl = el(
+                    "span",
+                    `ifc-qa-model-stat ${statCls}`,
+                    `${ms.passRate}% • ${ms.errorCount.toLocaleString()} err`
+                );
+                row.appendChild(nameEl);
+                row.appendChild(statEl);
+                row.addEventListener("click", () => {
+                    this.qaFilterModelId = ms.modelId;
+                    this.renderQaReport();
+                });
+                this.qaModelsEl.appendChild(row);
+            }
+            this.qaModelsEl.classList.remove("ifc-hidden");
+        }
+
+        // SOM-Toolkit Error Code breakdown strip (filtered by currently selected file)
+        this.qaCodesEl.replaceChildren();
+        const codeCounts = new Map<number, number>();
+        for (const iss of report.issues) {
+            if (this.qaFilterModelId !== "all" && iss.modelId !== this.qaFilterModelId) continue;
+            codeCounts.set(iss.issueCode, (codeCounts.get(iss.issueCode) ?? 0) + 1);
+        }
+        if (codeCounts.size > 0) {
+            this.qaCodesEl.appendChild(el("div", "ifc-qa-section-label", "Error Codes (SOM-Toolkit)"));
+            const wrap = el("div", "ifc-qa-code-pills");
+            const allCodeBtn = el(
+                "button",
+                `ifc-qa-code-pill ${this.qaFilterCode === 0 ? "ifc-qa-model-selected" : ""}`,
+                "All"
+            );
+            allCodeBtn.addEventListener("click", () => {
+                this.qaFilterCode = 0;
+                this.renderQaReport();
+            });
+            wrap.appendChild(allCodeBtn);
+
+            const sortedCodes = Array.from(codeCounts.entries()).sort((a, b) => a[0] - b[0]);
+            for (const [code, cnt] of sortedCodes) {
+                const meta = SOM_ISSUE_LABELS[code] ?? { codeName: `CODE_${code}`, shortLabel: `Code ${code}` };
+                const pill = el(
+                    "button",
+                    `ifc-qa-code-pill ${this.qaFilterCode === code ? "ifc-qa-model-selected" : ""}`,
+                    `#${code} ${meta.shortLabel} (${cnt.toLocaleString()})`
+                );
+                pill.title = `Code ${code}: ${meta.codeName}`;
+                pill.addEventListener("click", () => {
+                    this.qaFilterCode = this.qaFilterCode === code ? 0 : code;
+                    this.renderQaReport();
+                });
+                wrap.appendChild(pill);
+            }
+            this.qaCodesEl.appendChild(wrap);
+            this.qaCodesEl.classList.remove("ifc-hidden");
+        } else {
+            this.qaCodesEl.classList.add("ifc-hidden");
+        }
+
+        this.renderQaIssuesList();
+    }
+
+    private renderQaIssuesList(): void {
+        this.qaIssuesListEl.replaceChildren();
+        const report = this.qaReport;
+        if (!report) {
+            this.qaIssuesListEl.appendChild(
+                el("div", "ifc-models-empty", "Load a JSON rulebook and click Run Check to inspect missing or invalid IFC data.")
+            );
+            return;
+        }
+
+        const q = this.qaSearchInputEl.value.trim().toLowerCase();
+        const sev = this.qaSeveritySelectEl.value;
+
+        const filtered = report.issues.filter((iss) => {
+            if (this.qaFilterModelId !== "all" && iss.modelId !== this.qaFilterModelId) return false;
+            if (this.qaFilterCode !== 0 && iss.issueCode !== this.qaFilterCode) return false;
+            if (sev !== "all" && iss.severity !== sev) return false;
+            if (q) {
+                const hay = `#${iss.issueCode} ${iss.issueCodeName} ${iss.issueLabel} ${iss.modelName} ${iss.elementName} ${iss.ifcType} ${iss.globalId} ${iss.ruleName} ${iss.message}`.toLowerCase();
+                if (!hay.includes(q)) return false;
+            }
+            return true;
+        });
+
+        if (filtered.length === 0) {
+            const msg =
+                report.issues.length === 0
+                    ? "All checked elements passed every QA rule!"
+                    : "No issues match the current filter.";
+            this.qaIssuesListEl.appendChild(el("div", "ifc-models-empty", msg));
+            return;
+        }
+
+        const maxVisible = 250;
+        const shown = filtered.slice(0, maxVisible);
+        for (const iss of shown) {
+            const item = el("div", "ifc-qa-issue-card");
+            item.title = `Code ${iss.issueCode} (${iss.issueCodeName}) — Click to zoom to #${iss.expressId} in 3D`;
+            item.addEventListener("click", () => {
+                this.scene.selectAndZoomElement(iss.modelId, iss.expressId);
+            });
+
+            const top = el("div", "ifc-qa-issue-top");
+            const codeBadge = el(
+                "span",
+                iss.severity === "error" ? "ifc-qa-badge-err" : "ifc-qa-badge-warn",
+                `#${iss.issueCode} ${iss.issueLabel}`
+            );
+            codeBadge.title = iss.issueCodeName;
+            const elemTitle = el(
+                "span",
+                "ifc-qa-issue-elem",
+                `${iss.elementName} (${iss.ifcType})`
+            );
+            top.appendChild(codeBadge);
+            top.appendChild(elemTitle);
+
+            const msgEl = el("div", "ifc-qa-issue-msg", iss.message);
+            const metaEl = el(
+                "div",
+                "ifc-qa-issue-meta",
+                `${iss.issueCodeName}  •  ${iss.modelName}  •  #${iss.expressId}`
+            );
+
+            item.appendChild(top);
+            item.appendChild(msgEl);
+            item.appendChild(metaEl);
+            this.qaIssuesListEl.appendChild(item);
+        }
+
+        if (filtered.length > maxVisible) {
+            this.qaIssuesListEl.appendChild(
+                el(
+                    "div",
+                    "ifc-models-empty",
+                    `Showing first ${maxVisible} of ${filtered.length.toLocaleString()} issues. Click a file or error code above, or Export CSV for all rows.`
+                )
+            );
+        }
+    }
+
+    private downloadTextFile(fileName: string, content: string, mimeType: string): void {
+        try {
+            const blob = new Blob([content], { type: mimeType });
+            const url = URL.createObjectURL(blob);
+            const a = el("a");
+            a.href = url;
+            a.download = fileName;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+        } catch (err) {
+            this.showToast(`Export blocked by sandbox: ${String(err)}`, true);
         }
     }
 
@@ -1501,7 +2003,12 @@ export class Visual implements IVisual {
             formatDuration(totalLoadMs)
         ];
         if (this.currentBindings.length > 0) {
-            badgeParts.push(`PBI: ${this.lastMatchedPbi} matched`);
+            if (this.lastMatchedPbi > 0) {
+                badgeParts.push(`PBI: ${this.lastMatchedPbi.toLocaleString()} matched`);
+            } else {
+                const sample = this.currentBindings[0]?.key?.slice(0, 24) || "";
+                badgeParts.push(`PBI: 0/${this.currentBindings.length} matched (e.g. "${sample}")`);
+            }
         }
         this.statsBadgeEl.textContent = badgeParts.join("  •  ");
         this.statsBadgeEl.classList.remove("ifc-hidden");
@@ -1533,7 +2040,7 @@ export class Visual implements IVisual {
         const wrap = el("div", "ifc-empty-state");
         const card = el("div", "ifc-empty-card");
 
-        const badge = el("div", "ifc-empty-badge", "IFC-LITE RUST/WASM + THREE.JS");
+        const badge = el("div", "ifc-empty-badge", "IFC-LITE 3D BIM • BY TEXTONYM");
         const title = el("div", "ifc-empty-title", "Load Local or BIMcollab Nexus IFC Models");
         const sub = el(
             "div",
@@ -1746,17 +2253,48 @@ export class Visual implements IVisual {
         header.appendChild(closeBtn);
         this.inspectorEl.appendChild(header);
 
+        // Quick Navigation (Center / Zoom To / Focus)
+        const navRow = el("div", "ifc-inspector-actions");
+        const centerBtn = el("button", "ifc-mini-btn", "Center");
+        centerBtn.title = "Center orbit pivot on this element (C)";
+        centerBtn.addEventListener("click", () => this.scene.centerOnTarget());
+        const zoomBtn = el("button", "ifc-mini-btn", "Zoom To");
+        zoomBtn.title = "Zoom tightly onto this element (Z / F)";
+        zoomBtn.addEventListener("click", () => this.scene.zoomToTarget());
+        const focusBtn = el("button", "ifc-mini-btn", this.scene.isFocusActive() ? "Unfocus" : "Focus");
+        focusBtn.title = "Isolate and zoom tightly onto this element (Shift+F)";
+        focusBtn.classList.toggle("ifc-mini-active", this.scene.isFocusActive());
+        focusBtn.addEventListener("click", () => {
+            this.toggleFocusMode();
+            const active = this.scene.isFocusActive();
+            focusBtn.textContent = active ? "Unfocus" : "Focus";
+            focusBtn.classList.toggle("ifc-mini-active", active);
+        });
+        navRow.appendChild(centerBtn);
+        navRow.appendChild(zoomBtn);
+        navRow.appendChild(focusBtn);
+        this.inspectorEl.appendChild(navRow);
+
         // Quick Isolate / Hide / Show All element actions
         const actionRow = el("div", "ifc-inspector-actions");
         const isolateBtn = el("button", "ifc-mini-btn", "Isolate");
-        isolateBtn.addEventListener("click", () => this.scene.isolateSelected());
+        isolateBtn.addEventListener("click", () => {
+            this.scene.isolateSelected();
+            this.syncFocusButtonState();
+        });
         const hideBtn = el("button", "ifc-mini-btn", "Hide");
         hideBtn.addEventListener("click", () => {
             this.scene.hideSelected();
+            this.syncFocusButtonState();
             this.inspectorEl.classList.add("ifc-hidden");
         });
         const showAllBtn = el("button", "ifc-mini-btn", "Show All");
-        showAllBtn.addEventListener("click", () => this.scene.resetElementVisibility());
+        showAllBtn.addEventListener("click", () => {
+            this.scene.resetElementVisibility();
+            this.syncFocusButtonState();
+            focusBtn.textContent = "Focus";
+            focusBtn.classList.remove("ifc-mini-active");
+        });
         actionRow.appendChild(isolateBtn);
         actionRow.appendChild(hideBtn);
         actionRow.appendChild(showAllBtn);
@@ -1853,7 +2391,9 @@ export class Visual implements IVisual {
         }
 
         if (info.mode === "category" && info.categories && info.categories.length > 0) {
-            this.legendEl.appendChild(el("div", "ifc-legend-title", "PBI Categories"));
+            this.legendEl.appendChild(
+                el("div", "ifc-legend-title", this.colorMode === "qa" ? "QA Status" : "PBI Categories")
+            );
             const list = el("div", "ifc-legend-cats");
             for (const c of info.categories) {
                 const row = el("div", "ifc-legend-cat-row");
