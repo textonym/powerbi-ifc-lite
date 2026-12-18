@@ -145,6 +145,7 @@ export interface QaReport {
     models: ModelQaSummary[];
     issues: QaIssue[];
     elementStatuses: Map<string, QaElementStatus>;
+    elementPrimaryCodes: Map<string, number>;
 }
 
 export interface ModelQaInput {
@@ -709,6 +710,7 @@ export function runQaValidation(
     const allIssues: QaIssue[] = [];
     const modelSummaries: ModelQaSummary[] = [];
     const elementStatuses = new Map<string, QaElementStatus>();
+    const elementPrimaryCodes = new Map<string, number>();
 
     // Filter active rules by SOM Phase/UseCase and build O(1) ident lookup index
     const activeRules = ruleSet.rules.filter((r) =>
@@ -900,6 +902,7 @@ export function runQaValidation(
                         )
                     );
                     elementStatuses.set(`${model.modelId}:${expressId}`, "fail");
+                    elementPrimaryCodes.set(`${model.modelId}:${expressId}`, code);
                 } else {
                     unmatched++;
                 }
@@ -909,6 +912,7 @@ export function runQaValidation(
             checked++;
             let elErrors = 0;
             let elWarnings = 0;
+            let elFirstCode: number | undefined;
 
             const pushIssue = (
                 ruleName: string,
@@ -924,9 +928,11 @@ export function runQaValidation(
                 if (severity === "error") {
                     elErrors++;
                     modelErrors++;
+                    if (elFirstCode === undefined) elFirstCode = issueCode;
                 } else {
                     elWarnings++;
                     modelWarnings++;
+                    if (elFirstCode === undefined) elFirstCode = issueCode;
                 }
                 allIssues.push(
                     makeIssue(
@@ -1148,9 +1154,11 @@ export function runQaValidation(
             if (elErrors > 0) {
                 failed++;
                 elementStatuses.set(key, "fail");
+                if (elFirstCode !== undefined) elementPrimaryCodes.set(key, elFirstCode);
             } else if (elWarnings > 0) {
                 warnOnly++;
                 elementStatuses.set(key, "warning");
+                if (elFirstCode !== undefined) elementPrimaryCodes.set(key, elFirstCode);
             } else {
                 passed++;
                 elementStatuses.set(key, "pass");
@@ -1204,7 +1212,8 @@ export function runQaValidation(
         passRate: overallPassRate,
         models: modelSummaries,
         issues: allIssues,
-        elementStatuses
+        elementStatuses,
+        elementPrimaryCodes
     };
 }
 

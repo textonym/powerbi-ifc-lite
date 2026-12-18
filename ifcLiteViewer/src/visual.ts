@@ -28,6 +28,7 @@ import {
     IfcScene,
     MeasurementResult,
     PbiElementBinding,
+    QaColorScheme,
     SectionAxis,
     SelectedElementInfo
 } from "./ifcScene";
@@ -187,6 +188,7 @@ export class Visual implements IVisual {
     private qaRuleBannerEl: HTMLDivElement;
     private qaSummaryEl: HTMLDivElement;
     private qaActionsRowEl: HTMLDivElement;
+    private qaColorRowEl: HTMLDivElement;
     private qaColorBtnEl: HTMLButtonElement;
     private qaModelsEl: HTMLDivElement;
     private qaCodesEl: HTMLDivElement;
@@ -343,6 +345,7 @@ export class Visual implements IVisual {
         this.qaRuleBannerEl = el("div", "ifc-qa-rule-banner", "Load a SOMtoolkit (.SOMjson), bSDD, or custom QA JSON rulebook to validate loaded IFCs.");
         this.qaSummaryEl = el("div", "ifc-models-summary ifc-hidden");
         this.qaActionsRowEl = el("div", "ifc-models-actions ifc-hidden");
+        this.qaColorRowEl = el("div", "ifc-qa-color-row ifc-hidden");
         this.qaColorBtnEl = el("button", "ifc-mini-btn", "3D Color: QA");
         this.qaModelsEl = el("div", "ifc-qa-models ifc-hidden");
         this.qaCodesEl = el("div", "ifc-qa-codes ifc-hidden");
@@ -1942,6 +1945,58 @@ export class Visual implements IVisual {
         this.qaActionsRowEl.appendChild(exportJsonBtn);
         panel.appendChild(this.qaActionsRowEl);
 
+        // Customizable QA Color Scheme & Swatches (By Status vs By Error Code)
+        const schemeSel = el("select", "ifc-select");
+        schemeSel.title = "Color 3D elements by Pass/Fail status or by SOM Error Code (#1-#13)";
+        const schemeOpts: Array<[QaColorScheme, string]> = [
+            ["status", "By Status"],
+            ["code", "By Code"]
+        ];
+        for (const [val, lbl] of schemeOpts) {
+            const opt = el("option", undefined, lbl);
+            opt.value = val;
+            schemeSel.appendChild(opt);
+        }
+        schemeSel.addEventListener("change", () => {
+            this.scene.setQaColorOptions(undefined, schemeSel.value as QaColorScheme);
+            if (this.colorMode !== "qa") {
+                this.colorMode = "qa";
+                this.colorSelectEl.value = "qa";
+                this.scene.setColorMode("qa");
+                this.qaColorBtnEl.classList.add("ifc-mini-active");
+            }
+            this.renderLegend();
+        });
+        this.qaColorRowEl.appendChild(schemeSel);
+
+        const swatches: Array<{ key: "fail" | "warning" | "pass" | "unchecked"; label: string; def: string }> = [
+            { key: "fail", label: "Fail", def: "#ef4444" },
+            { key: "warning", label: "Warn", def: "#f59e0b" },
+            { key: "pass", label: "Pass", def: "#22c55e" },
+            { key: "unchecked", label: "Other", def: "#64748b" }
+        ];
+        for (const sw of swatches) {
+            const lbl = el("label", "ifc-qa-swatch");
+            const inp = el("input", "ifc-qa-color-input");
+            inp.type = "color";
+            inp.value = sw.def;
+            inp.title = `Choose ${sw.label} color`;
+            inp.addEventListener("input", () => {
+                this.scene.setQaColorOptions({ [sw.key]: inp.value });
+                if (this.colorMode !== "qa") {
+                    this.colorMode = "qa";
+                    this.colorSelectEl.value = "qa";
+                    this.scene.setColorMode("qa");
+                    this.qaColorBtnEl.classList.add("ifc-mini-active");
+                }
+                this.renderLegend();
+            });
+            lbl.appendChild(inp);
+            lbl.appendChild(el("span", undefined, sw.label));
+            this.qaColorRowEl.appendChild(lbl);
+        }
+        panel.appendChild(this.qaColorRowEl);
+
         // Always-visible Per-File Results section (above error details)
         panel.appendChild(this.qaModelsEl);
 
@@ -2019,7 +2074,7 @@ export class Visual implements IVisual {
         this.qaFilterModelId = "all";
         this.qaFilterCode = 0;
         this.qaReport = runQaValidation(this.qaRuleSet, inputs);
-        this.scene.setQaStatuses(this.qaReport.elementStatuses);
+        this.scene.setQaStatuses(this.qaReport.elementStatuses, this.qaReport.elementPrimaryCodes);
 
         // Automatically switch to QA 3D color mode so failing elements stand out immediately
         this.colorMode = "qa";
@@ -2053,6 +2108,7 @@ export class Visual implements IVisual {
         }
         this.qaSummaryEl.classList.remove("ifc-hidden");
         this.qaActionsRowEl.classList.remove("ifc-hidden");
+        this.qaColorRowEl.classList.remove("ifc-hidden");
 
         // Per-file breakdown (always visible above error details)
         this.qaModelsEl.replaceChildren();

@@ -913,8 +913,38 @@
 .ifc-qa-panel > .ifc-models-actions,
 .ifc-qa-panel > .ifc-models-summary,
 .ifc-qa-panel > .ifc-qa-rule-banner,
+.ifc-qa-panel > .ifc-qa-color-row,
 .ifc-qa-panel > .ifc-qa-filter-row {
     flex-shrink: 0;
+}
+
+.ifc-qa-color-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 5px 10px;
+    background: rgba(30, 41, 59, 0.42);
+    border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+}
+
+.ifc-qa-swatch {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 10px;
+    color: #cbd5e1;
+    cursor: pointer;
+}
+
+.ifc-qa-color-input {
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    border-radius: 4px;
+    background: transparent;
+    cursor: pointer;
 }
 
 .ifc-qa-section-label {

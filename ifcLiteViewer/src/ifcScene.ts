@@ -18,6 +18,25 @@ import { ParsedMesh } from "./ifcEngine";
 import { ElementMetadata, ModelMetadata, uuidToIfcGuid } from "./stepMetadata";
 
 export type ColorMode = "ifc" | "type" | "model" | "pbi" | "qa";
+export type QaColorScheme = "status" | "code";
+
+export interface QaColorPalette {
+    fail: string;
+    warning: string;
+    pass: string;
+    unchecked: string;
+}
+
+const SOM_CODE_COLOR_MAP: Record<number, { hex: string; label: string }> = {
+    1: { hex: "#ef4444", label: "#1 Missing Ident Pset" },
+    2: { hex: "#f97316", label: "#2 Missing Ident Prop" },
+    3: { hex: "#e11d48", label: "#3 Unknown Class" },
+    4: { hex: "#dc2626", label: "#4 GUID Issue" },
+    5: { hex: "#a855f7", label: "#5 Missing Pset" },
+    6: { hex: "#f59e0b", label: "#6 Missing/Empty Prop" },
+    7: { hex: "#ec4899", label: "#7 Invalid Value" },
+    13: { hex: "#06b6d4", label: "#13 Wrong DataType" }
+};
 
 export interface PbiElementBinding {
     key: string;
@@ -217,6 +236,14 @@ export class IfcScene {
     private totalBounds = new THREE.Box3();
     private pbiByElemKey = new Map<string, PbiElementBinding>();
     private qaStatusByElemKey = new Map<string, "pass" | "fail" | "warning">();
+    private qaCodeByElemKey = new Map<string, number>();
+    private qaColorScheme: QaColorScheme = "status";
+    private qaPalette: QaColorPalette = {
+        fail: "#ef4444",
+        warning: "#f59e0b",
+        pass: "#22c55e",
+        unchecked: "#64748b"
+    };
     private hasPbiFilter = false;
     private pbiMeasureRange: [number, number] = [0, 1];
 
@@ -667,12 +694,34 @@ export class IfcScene {
         };
     }
 
-    public setQaStatuses(statuses: Map<string, "pass" | "fail" | "warning"> | null): void {
+    public setQaStatuses(
+        statuses: Map<string, "pass" | "fail" | "warning"> | null,
+        primaryCodes?: Map<string, number> | null
+    ): void {
         this.qaStatusByElemKey.clear();
+        this.qaCodeByElemKey.clear();
         if (statuses) {
             for (const [k, v] of statuses.entries()) {
                 this.qaStatusByElemKey.set(k, v);
             }
+        }
+        if (primaryCodes) {
+            for (const [k, v] of primaryCodes.entries()) {
+                this.qaCodeByElemKey.set(k, v);
+            }
+        }
+        this.applyVisibilityAndStyles();
+    }
+
+    public setQaColorOptions(
+        palette?: Partial<QaColorPalette>,
+        scheme?: QaColorScheme
+    ): void {
+        if (palette) {
+            this.qaPalette = { ...this.qaPalette, ...palette };
+        }
+        if (scheme) {
+            this.qaColorScheme = scheme;
         }
         this.applyVisibilityAndStyles();
     }
@@ -1144,12 +1193,22 @@ export class IfcScene {
 
     public getPbiLegendInfo(): PbiLegendInfo {
         if (this.colorMode === "qa" && this.qaStatusByElemKey.size > 0) {
+            if (this.qaColorScheme === "code") {
+                const presentCodes = new Set<number>(this.qaCodeByElemKey.values());
+                const cats: Array<{ name: string; colorHex: string }> = [];
+                for (const code of Array.from(presentCodes).sort((a, b) => a - b)) {
+                    const entry = SOM_CODE_COLOR_MAP[code] ?? { hex: this.qaPalette.fail, label: `#${code} Error` };
+                    cats.push({ name: entry.label, colorHex: entry.hex });
+                }
+                cats.push({ name: "QA Passed", colorHex: this.qaPalette.pass });
+                return { mode: "category", categories: cats };
+            }
             return {
                 mode: "category",
                 categories: [
-                    { name: "QA Failed (Error)", colorHex: "#ef4444" },
-                    { name: "QA Warning", colorHex: "#f59e0b" },
-                    { name: "QA Passed", colorHex: "#22c55e" }
+                    { name: "QA Failed (Error)", colorHex: this.qaPalette.fail },
+                    { name: "QA Warning", colorHex: this.qaPalette.warning },
+                    { name: "QA Passed", colorHex: this.qaPalette.pass }
                 ]
             };
         }
@@ -1498,14 +1557,18 @@ export class IfcScene {
                         tmpCol.setHex(entry.modelColorHex);
                     } else if (this.colorMode === "qa") {
                         const qaStatus = this.qaStatusByElemKey.get(key);
-                        if (qaStatus === "fail") {
-                            tmpCol.setHex(0xef4444);
+                        if (this.qaColorScheme === "code" && (qaStatus === "fail" || qaStatus === "warning")) {
+                            const code = this.qaCodeByElemKey.get(key);
+                            const hex = (code !== undefined ? SOM_CODE_COLOR_MAP[code]?.hex : undefined) ?? this.qaPalette.fail;
+                            tmpCol.set(hex);
+                        } else if (qaStatus === "fail") {
+                            tmpCol.set(this.qaPalette.fail);
                         } else if (qaStatus === "warning") {
-                            tmpCol.setHex(0xf59e0b);
+                            tmpCol.set(this.qaPalette.warning);
                         } else if (qaStatus === "pass") {
-                            tmpCol.setHex(0x22c55e);
+                            tmpCol.set(this.qaPalette.pass);
                         } else {
-                            tmpCol.setHex(0x64748b);
+                            tmpCol.set(this.qaPalette.unchecked);
                         }
                     } else if (this.colorMode === "pbi" && pbiBinding) {
                         if (typeof pbiBinding.measure === "number" && Number.isFinite(pbiBinding.measure)) {
